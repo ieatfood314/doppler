@@ -41,7 +41,7 @@ git clone https://github.com/ieatfood314/doppler ~/.local/share/doppler/app
 ~/.local/share/doppler/app/install.sh --hub https://your-hub --root /path/to/your/copy/of/the/music
 ```
 
-Leave out `--root` to stream everything from the hub. Then bind two shortcuts in your desktop's settings: `doppler 1` and `doppler 2`.
+Leave out `--root` to stream everything from the hub. Then bind two shortcuts in your desktop's settings: `doppler 1` and `doppler 2`. To add or change the hub later, use **Settings** in Doppler's window (or `doppler connect URL`); the running player connects straight away.
 
 ### An Android phone
 

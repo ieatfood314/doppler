@@ -1,8 +1,9 @@
+import os
 import tempfile
 import unittest
 from unittest import mock
 
-from doppler.player import Player
+from doppler.player import Player, load_config
 
 
 class Counting(unittest.TestCase):
@@ -115,6 +116,60 @@ class Counting(unittest.TestCase):
         self.assertEqual(again._plays_out, again.plays)
         self.assertEqual(again.listened, {"2026-11": {"2/a.flac": [90.0, 1]}})
         self.assertEqual(again._listened_out, again.listened)
+
+
+class Connect(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.env = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.dir.name + "/config"})
+        self.env.start()
+        config = {"hub": "", "device": "mars", "root": "/music", "eq": {"f:1": "rock"}, "port": 4636}
+        self.player = Player(config, self.dir.name + "/state", self.dir.name + "/run")
+        self.player._start_hub = mock.Mock()
+
+    def tearDown(self):
+        self.env.stop()
+        self.dir.cleanup()
+
+    def test_connect_saves_and_applies_the_hub_without_a_restart(self):
+        p = self.player
+        reply = p.connect(" https://hub.example/ ")
+        self.assertEqual(reply, {"ok": True, "hub": "https://hub.example", "device": "mars"})
+        self.assertEqual(p.hub.base, "https://hub.example")
+        self.assertEqual(p.view()["hub"], {"url": "https://hub.example", "online": False})
+        p._start_hub.assert_called_once_with()
+        saved = load_config()
+        self.assertEqual(saved["hub"], "https://hub.example")
+        self.assertEqual((saved["root"], saved["eq"], saved["port"]), ("/music", {"f:1": "rock"}, 4636))
+
+    def test_a_bad_address_does_not_replace_the_saved_hub(self):
+        p = self.player
+        reply = p.connect("hub.example")
+        self.assertFalse(reply["ok"])
+        self.assertEqual(p.hub.base, "")
+        self.assertEqual(load_config()["hub"], "")
+        p._start_hub.assert_not_called()
+
+    def test_a_new_hub_forces_a_library_refresh(self):
+        p = self.player
+        p.library_rev = "old-rev"
+        p.hub_state = {"slots": {"1": "f:old"}}
+        p.hub_online = True
+        p.connect("https://new.example")
+        self.assertEqual(p.library_rev, "")
+        self.assertIsNone(p.hub_state)
+        self.assertFalse(p.hub_online)
+
+    def test_the_sender_is_not_duplicated_when_a_hub_changes(self):
+        p = self.player
+        p._start_hub = Player._start_hub.__get__(p)
+        with mock.patch("doppler.player.threading.Thread") as thread:
+            thread.return_value.start = mock.Mock()
+            p._start_hub()
+            p._start_hub()
+        targets = [call.kwargs["target"] for call in thread.call_args_list]
+        self.assertEqual(targets.count(p._sender), 1)
+        self.assertEqual(targets.count(p._watcher), 2)
 
 
 class PlayNext(unittest.TestCase):

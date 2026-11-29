@@ -207,11 +207,9 @@ def main(argv=None):
     elif command == "version":
         print(__version__)
     elif command == "connect" and rest:
-        from .player import load_config, save_config
-        config = load_config()
-        config["hub"] = rest[0].rstrip("/")
-        save_config(config)
-        print(f"This computer ({config['device']}) now syncs with {config['hub']}")
+        reply = ask("/connect", {"hub": rest[0]})
+        show(reply)
+        print(f"This computer ({reply['device']}) now syncs with {reply['hub'] or 'no hub'}")
     elif command == "daemon":
         from .player import run
         parser = argparse.ArgumentParser(prog="doppler daemon")

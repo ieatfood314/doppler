@@ -27,6 +27,8 @@ Window {
     property real fetchedAt: 0
     property real now: Date.now()
     property bool libraryOpen: false
+    property bool settingsOpen: false
+    property bool settingsBusy: false
     property string drawerView: "library"   // what the drawer shows under a playlist: "library", "recent" or "listening"
     property string openPlaylist: ""
     property var recentTracks: []
@@ -86,6 +88,21 @@ Window {
     }
     function take(data) { if (data && data.rev !== undefined) { st = data; fetchedAt = Date.now() } }
     function act(path, body) { call("POST", path, body || {}, function (r) { if (r && r.ok === false && r.error) toast.show(r.error) }) }
+    function openSettings() {
+        settingsBusy = false; settingsError.text = ""; hubField.text = st ? st.hub.url : ""
+        settingsOpen = true; hubField.forceActiveFocus(); hubField.selectAll()
+    }
+    function saveSettings() {
+        if (settingsBusy) return
+        settingsBusy = true; settingsError.text = ""
+        call("POST", "/connect", { hub: hubField.text.trim() }, function (r) {
+            settingsBusy = false
+            if (r && r.ok) {
+                settingsOpen = false
+                toast.show(r.hub ? "Hub connected" : "Hub removed")
+            } else settingsError.text = r && r.error ? r.error : "The player didn't answer"
+        })
+    }
     function hub(method, path, body, done) {
         call("POST", "/hub", { method: method, path: path, body: body || null }, function (r) {
             if (r && r.ok === false && r.error) toast.show(r.error)
@@ -107,6 +124,7 @@ Window {
         onTriggered: { win.contentItem.grabToImage(function (r) { r.saveToFile(args[args.indexOf("--shot") + 1]); Qt.quit() }) }
     }
     Timer { interval: 900; running: args.indexOf("--library") >= 0; onTriggered: { var i = args.indexOf("--library"); if (args[i + 1] && args[i + 1].indexOf("--") !== 0) showPlaylist(args[i + 1]); else if (args[i + 1] === "--recent") showDrawer("recent"); else if (args[i + 1] === "--listening") showDrawer("listening"); else libraryOpen = true } }
+    Timer { interval: 900; running: args.indexOf("--settings") >= 0; onTriggered: openSettings() }
     Timer { interval: 900; running: args.indexOf("--wrapped") >= 0; onTriggered: openWrapped(new Date().getFullYear()) }
     Timer { interval: 1700; running: args.indexOf("--wrapped") >= 0; onTriggered: wrapPage = +args[args.indexOf("--wrapped") + 1] || 0 }
 
@@ -242,15 +260,15 @@ Window {
         return days < 730 ? "A year ago" : Math.floor(days / 365) + " years ago"
     }
 
-    Shortcut { sequence: "1"; onActivated: act("/slot", { slot: "1" }); enabled: !wrap }
-    Shortcut { sequence: "2"; onActivated: act("/slot", { slot: "2" }); enabled: !wrap }
-    Shortcut { sequence: "Space"; onActivated: act("/toggle"); enabled: !wrap }
-    Shortcut { sequence: "Right"; onActivated: act("/next"); enabled: !wrap }
-    Shortcut { sequence: "Left"; onActivated: act("/prev"); enabled: !wrap }
-    Shortcut { sequences: ["Right", "Space", "Return"]; enabled: !!wrap; onActivated: wrapStep(1) }
-    Shortcut { sequence: "Left"; enabled: !!wrap; onActivated: wrapStep(-1) }
-    Shortcut { sequence: "Escape"; onActivated: { if (wrap) wrap = null; else if (confirm.visible) confirm.visible = false; else if (openPlaylist && plPage.pickMode) { plPage.picked = []; plPage.choosing = false } else if (openPlaylist && plFind.text) plFind.text = ""; else if (openPlaylist) openPlaylist = ""; else if (libraryOpen && search.text) search.text = ""; else if (libraryOpen) closeDrawer(); else win.close() } }
-    Shortcut { sequence: "Ctrl+F"; onActivated: { if (openPlaylist) plFind.forceActiveFocus(); else { showDrawer("library"); search.forceActiveFocus() } } }
+    Shortcut { sequence: "1"; onActivated: act("/slot", { slot: "1" }); enabled: !wrap && !settingsOpen }
+    Shortcut { sequence: "2"; onActivated: act("/slot", { slot: "2" }); enabled: !wrap && !settingsOpen }
+    Shortcut { sequence: "Space"; onActivated: act("/toggle"); enabled: !wrap && !settingsOpen }
+    Shortcut { sequence: "Right"; onActivated: act("/next"); enabled: !wrap && !settingsOpen }
+    Shortcut { sequence: "Left"; onActivated: act("/prev"); enabled: !wrap && !settingsOpen }
+    Shortcut { sequences: ["Right", "Space", "Return"]; enabled: !!wrap && !settingsOpen; onActivated: wrapStep(1) }
+    Shortcut { sequence: "Left"; enabled: !!wrap && !settingsOpen; onActivated: wrapStep(-1) }
+    Shortcut { sequence: "Escape"; onActivated: { if (settingsOpen) settingsOpen = false; else if (wrap) wrap = null; else if (confirm.visible) confirm.visible = false; else if (openPlaylist && plPage.pickMode) { plPage.picked = []; plPage.choosing = false } else if (openPlaylist && plFind.text) plFind.text = ""; else if (openPlaylist) openPlaylist = ""; else if (libraryOpen && search.text) search.text = ""; else if (libraryOpen) closeDrawer(); else win.close() } }
+    Shortcut { sequence: "Ctrl+F"; enabled: !settingsOpen; onActivated: { if (openPlaylist) plFind.forceActiveFocus(); else { showDrawer("library"); search.forceActiveFocus() } } }
     Shortcut { sequence: "Ctrl+Q"; onActivated: win.close() }
 
     // ------------------------------------------------------------ the sky
@@ -474,9 +492,14 @@ Window {
             color: dust; font.pixelSize: 13
             text: !st ? "Starting the player" : (st.message ? st.message : (!st.hub.url ? "Not synced: no hub set" : (!st.hub.online ? "Offline. Picks up the sync when the hub is back" : "")))
         }
+        Pill {
+            id: settingsButton
+            anchors { right: parent.right; top: parent.top }
+            label: "Settings"; onClicked: openSettings()
+        }
         Rectangle {
             visible: st && st.elsewhere && st.elsewhere.playing
-            anchors { right: parent.right; top: parent.top }
+            anchors { right: settingsButton.left; rightMargin: 10; top: parent.top }
             height: 44; width: elseRow.implicitWidth + 28; radius: 16; color: panel; border.color: hairline
             Row {
                 id: elseRow; anchors.centerIn: parent; spacing: 14
@@ -1213,6 +1236,39 @@ Window {
                         Text { color: starlight; font.family: sans.name; font.pixelSize: 40; font.weight: Font.Medium; text: grouped(story.w.songs) } }
                     Column { Words { color: dust; font.pixelSize: 15; text: "Top month" }
                         Text { color: starlight; font.family: sans.name; font.pixelSize: 40; font.weight: Font.Medium; text: monthName(story.best) } }
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        id: settings
+        anchors.fill: parent; visible: settingsOpen; color: Qt.rgba(0, 0, 0, 0.6); z: 10
+        MouseArea { anchors.fill: parent; onClicked: settingsOpen = false }
+        Rectangle {
+            anchors.centerIn: parent; width: Math.min(440, parent.width - 60); height: settingsCol.implicitHeight + 48
+            radius: 20; color: panel; border.color: hairline
+            MouseArea { anchors.fill: parent }
+            Column {
+                id: settingsCol; anchors { left: parent.left; right: parent.right; top: parent.top; margins: 24 }
+                spacing: 10
+                Text { text: "Settings"; color: starlight; font.family: sans.name; font.pixelSize: 26; font.weight: Font.Medium }
+                Words { text: "Hub address"; color: dust; font.pixelSize: 13; topPadding: 8 }
+                Rectangle {
+                    width: parent.width; height: 44; radius: 12; color: "#000000"
+                    border.color: hubField.activeFocus ? faint : hairline
+                    TextInput {
+                        id: hubField; anchors.fill: parent; anchors.margins: 12; color: starlight
+                        font.family: sans.name; font.pixelSize: 15; clip: true; selectByMouse: true
+                        onAccepted: saveSettings()
+                    }
+                    Words { anchors.fill: parent; anchors.margins: 12; visible: !hubField.text; color: faint; text: "https://your-hub" }
+                }
+                Words { id: settingsError; width: parent.width; wrapMode: Text.Wrap; elide: Text.ElideNone; color: red; font.pixelSize: 13 }
+                Row {
+                    anchors.right: parent.right; spacing: 8; topPadding: settingsError.text ? 4 : 10
+                    Pill { label: "Cancel"; onClicked: settingsOpen = false }
+                    Pill { label: settingsBusy ? "Connecting…" : "Save"; strong: true; opacity: settingsBusy ? 0.55 : 1; onClicked: saveSettings() }
                 }
             }
         }

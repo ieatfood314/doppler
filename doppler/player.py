@@ -119,6 +119,7 @@ class Player:
         self.tray = None
         self._outbox: dict[str, dict] = {}
         self._outbox_ready = threading.Condition()
+        self._sender_started = False
         self._dir_cache: dict[str, tuple[float, set]] = {}
         self.plays: dict[str, list] = {}       # this install's own counts: {track: [count, last played]}
         self.hub_plays: dict[str, list] = {}   # everyone's, as the hub last said
@@ -354,22 +355,24 @@ class Player:
                                            or time.monotonic() - self._listened_sent >= LISTENED_EVERY):
                     listened, self._listened_out = self._listened_out, {}
             if plays or listened:
+                hub = self.hub
                 try:
                     body = {"source": self.source, "plays": plays}
                     if listened:
                         body["listened"] = listened
-                    reply = self.hub.request("POST", "/api/plays", body)
+                    reply = hub.request("POST", "/api/plays", body)
                     if listened:
                         self._listened_sent = time.monotonic()
                     if plays:
-                        self.events.put(("plays", (reply.get("plays") or {}, False)))
+                        self.events.put(("plays", (hub, reply.get("plays") or {}, False)))
                 except OSError:
                     with self._outbox_ready:
                         core.merge_plays(self._plays_out, plays)
                         core.merge_listening(self._listened_out, listened)
+                    if hub is self.hub:
+                        self.events.put(("hub-offline", hub))
             if playlist is None:
-                if plays and self._plays_out:  # couldn't send them: wait a little before trying again
-                    self.events.put(("hub-offline", None))
+                if plays and self._plays_out and hub is self.hub:  # couldn't send them: wait before trying again
                     time.sleep(5)
                 continue
             session = item["session"]
@@ -377,12 +380,13 @@ class Player:
             body.update(device=self.device, claim=item["claim"], age=time.monotonic() - item["at"])
             if item["claim"]:
                 body["order"] = session["order"]
+            hub = self.hub
             try:
-                reply = self.hub.request("POST", "/api/session", body)
+                reply = hub.request("POST", "/api/session", body)
                 if reply.get("needOrder"):
                     body["order"] = session["order"]
                     body["age"] = time.monotonic() - item["at"]
-                    reply = self.hub.request("POST", "/api/session", body)
+                    reply = hub.request("POST", "/api/session", body)
             except OSError:
                 # Keep it for the next report to carry, unless a newer one is already waiting.
                 with self._outbox_ready:
@@ -390,33 +394,72 @@ class Player:
                     if item["claim"] and not newer["claim"]:
                         # a claim keeps the time of its press, or it would look newer than presses made elsewhere since
                         newer["claim"], newer["at"] = True, item["at"]
-                self.events.put(("hub-offline", None))
-                time.sleep(5)
+                if hub is self.hub:
+                    self.events.put(("hub-offline", hub))
+                    time.sleep(5)
                 with self._outbox_ready:
                     self._outbox_ready.notify()
                 continue
-            self.events.put(("reported", (playlist, session, reply)))
+            self.events.put(("reported", (hub, playlist, session, reply)))
 
-    def _watcher(self):
+    def _start_hub(self):
+        """Start syncing, including when Settings adds a hub after the player was already running."""
+        if not self._sender_started:
+            self._sender_started = True
+            threading.Thread(target=self._sender, daemon=True).start()
+        # A changed address gets a fresh watcher. The old one leaves after its outstanding request.
+        threading.Thread(target=self._watcher, args=(self.hub,), daemon=True).start()
+
+    def _watcher(self, hub: HubClient):
         """Hold a request open on the hub; it answers the moment anything changes."""
         rev, wait = 0, 2.0
-        while True:
+        while hub is self.hub:
             try:
-                state = self.hub.get(f"/api/wait?rev={rev}&timeout=50", timeout=65) if rev else self.hub.get("/api/state")
+                state = hub.get(f"/api/wait?rev={rev}&timeout=50", timeout=65) if rev else hub.get("/api/state")
                 library = None
                 if state["library"]["rev"] != self.library_rev:
-                    library = self.hub.get("/api/library", timeout=20)
+                    library = hub.get("/api/library", timeout=20)
+                if hub is not self.hub:
+                    return
                 rev, wait = state["rev"], 2.0
-                self.events.put(("hub", (state, library, time.time())))
+                self.events.put(("hub", (hub, state, library, time.time())))
                 if state.get("playsRev", 0) != self.hub_plays_rev:
-                    reply = self.hub.get("/api/plays", timeout=20)
+                    reply = hub.get("/api/plays", timeout=20)
+                    if hub is not self.hub:
+                        return
                     self.hub_plays_rev = reply.get("playsRev", 0)
-                    self.events.put(("plays", (reply.get("plays") or {}, True)))
+                    self.events.put(("plays", (hub, reply.get("plays") or {}, True)))
             except (OSError, KeyError, TypeError):
-                self.events.put(("hub-offline", None))
+                if hub is not self.hub:
+                    return
+                self.events.put(("hub-offline", hub))
                 rev = 0
                 time.sleep(wait)
                 wait = min(wait * 2, 60)
+
+    def connect(self, url: str):
+        """Point this running player at a hub, and keep the choice for the next start."""
+        url = url.strip().rstrip("/")
+        parsed = urlparse(url)
+        if url and (parsed.scheme not in ("http", "https") or not parsed.netloc):
+            return {"ok": False, "error": "use an http:// or https:// hub address"}
+        self.config["hub"] = url
+        save_config(self.config)
+        self.hub = HubClient(url)
+        self.hub_online = False
+        self.hub_offset = 0.0
+        self.hub_state = None
+        self.hub_plays = {}
+        self.hub_plays_rev = -1
+        self.library_rev = ""  # fetch the newly chosen hub's tags even if its rev matches the old one's
+        self.plays_rev += 1
+        self.message = ""
+        if url:
+            self._start_hub()
+        else:
+            self.scan_local()
+        self.bump()
+        return {"ok": True, "hub": url, "device": self.device}
 
     def _on_hub(self, state: dict, library: dict | None, received: float):
         self.hub_offset = state["now"] - received
@@ -898,8 +941,7 @@ class Player:
 
     def run(self):
         if self.hub.base:
-            threading.Thread(target=self._sender, daemon=True).start()
-            threading.Thread(target=self._watcher, daemon=True).start()
+            self._start_hub()
         else:
             self.scan_local()
         next_beat = time.monotonic() + HEARTBEAT
@@ -919,15 +961,21 @@ class Player:
                 elif kind == "mpv":
                     self._on_mpv(data)
                 elif kind == "hub":
-                    self._on_hub(*data)
+                    hub, state, library, received = data
+                    if hub is self.hub:
+                        self._on_hub(state, library, received)
                 elif kind == "hub-offline":
-                    if self.hub_online:
+                    if data is self.hub and self.hub_online:
                         self.hub_online = False
                         self.bump()
                 elif kind == "reported":
-                    self._on_reported(*data)
+                    hub, playlist, session, reply = data
+                    if hub is self.hub:
+                        self._on_reported(playlist, session, reply)
                 elif kind == "plays":
-                    self._on_plays(*data)
+                    hub, plays, everything = data
+                    if hub is self.hub:
+                        self._on_plays(plays, everything)
                 elif kind == "quit":
                     break
                 now = time.monotonic()
@@ -1131,6 +1179,19 @@ class Api(BaseHTTPRequestHandler):
                 return self._json(player.call(player.step, -1))
             if path == "/seek":
                 return self._json(player.call(player.seek, float(body.get("position", 0))))
+            if path == "/connect":
+                url = str(body.get("hub", "")).strip().rstrip("/")
+                parsed = urlparse(url)
+                if url and (parsed.scheme not in ("http", "https") or not parsed.netloc):
+                    return self._json({"ok": False, "error": "use an http:// or https:// hub address"})
+                if url:
+                    try:
+                        state = HubClient(url).get("/api/state")
+                    except OSError as error:
+                        return self._json({"ok": False, "error": f"can't reach the hub: {error}"})
+                    if not isinstance(state, dict) or "library" not in state:
+                        return self._json({"ok": False, "error": "that address isn't a doppler hub"})
+                return self._json(player.call(player.connect, url))
             if path == "/hub":
                 # Pass playlist, slot and mode edits straight through to the hub.
                 reply = player.hub.request(str(body.get("method", "POST")), str(body.get("path", "")), body.get("body"))

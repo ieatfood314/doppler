@@ -1,6 +1,6 @@
 import unittest
 
-from doppler.tray import action_label, track_text
+from doppler.tray import action_label, slot_label, track_text
 
 
 class TrayText(unittest.TestCase):
@@ -19,6 +19,13 @@ class TrayText(unittest.TestCase):
         state = {"playing": True, "loaded": True, "track": {"artist": "", "title": "Song"}}
         self.assertEqual(action_label(state), "Pause")
         self.assertEqual(track_text(state), "Playing: Song")
+
+    def test_slots_say_what_is_on_them(self):
+        state = {"slots": {"1": "1", "2": "Focus"}}
+        self.assertEqual(slot_label("1", state), "Playlist 1")
+        self.assertEqual(slot_label("2", state), "Playlist 2: Focus")
+        self.assertEqual(slot_label("2", {"slots": {}}), "Playlist 2 (not set)")
+        self.assertEqual(slot_label("1", {}), "Playlist 1 (not set)")
 
 
 if __name__ == "__main__":

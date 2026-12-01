@@ -10,7 +10,8 @@ Window {
     minimumWidth: 640; minimumHeight: 460
     visible: true
     color: "#000000"
-    title: "doppler"
+    // The taskbar says what's playing, so it can be told without bringing the window up.
+    title: st && st.playing && st.track ? st.track.title + (st.track.artist ? ", " + st.track.artist : "") + " · doppler" : "doppler"
 
     readonly property color starlight: "#E9E4FF"
     readonly property color dust: "#8E8AA8"
@@ -86,8 +87,31 @@ Window {
         if (body !== undefined && body !== null) { x.setRequestHeader("Content-Type", "application/json"); x.send(JSON.stringify(body)) }
         else x.send()
     }
-    function take(data) { if (data && data.rev !== undefined) { st = data; fetchedAt = Date.now() } }
-    function act(path, body) { call("POST", path, body || {}, function (r) { if (r && r.ok === false && r.error) toast.show(r.error) }) }
+    function take(data) { if (data && data.rev !== undefined) { st = data; fetchedAt = Date.now(); playerGone = false } }
+    // True while the background player can't be reached (restarting, or stopped): what's on show is stale.
+    property bool playerGone: false
+    function act(path, body) {
+        call("POST", path, body || {}, function (r) {
+            if (!r) toast.show("The player didn't answer")
+            else if (r.ok === false && r.error) toast.show(r.error)
+        })
+    }
+    // A dialog or the year's story is up: the playing keys leave it alone.
+    readonly property bool modal: !!wrap || settingsOpen || confirm.visible
+    // The 1 and 2: play that slot, or show where to choose one when nothing is on it yet.
+    function playSlot(s) {
+        if (st && !view(st.slots[s] || "")) {
+            showDrawer("library")
+            toast.show("Open any playlist and press its " + s + " to put it on this key")
+            return
+        }
+        act("/slot", { slot: s })
+    }
+    function seekBy(seconds) {
+        if (!st || !st.track) return
+        var d = st.track.duration || 0, p = Math.max(0, position() + seconds)
+        act("/seek", { position: d > 0 ? Math.min(p, Math.max(0, d - 1)) : p })
+    }
     function openSettings() {
         settingsBusy = false; settingsError.text = ""; hubField.text = st ? st.hub.url : ""
         settingsOpen = true; hubField.forceActiveFocus(); hubField.selectAll()
@@ -111,11 +135,11 @@ Window {
     }
     function watch() {
         call("GET", "/wait?timeout=50&rev=" + (st ? st.rev : 0), null, function (d, status) {
-            if (d) { take(d); watch() } else retry.start()
+            if (d) { take(d); watch() } else { playerGone = true; retry.start() }
         })
     }
     Timer { id: retry; interval: 2000; onTriggered: win.watch() }
-    Timer { interval: 250; running: st && st.playing; repeat: true; onTriggered: win.now = Date.now() }
+    Timer { interval: 250; running: st && st.playing && !playerGone; repeat: true; onTriggered: win.now = Date.now() }
     Component.onCompleted: { call("GET", "/state", null, function (d) { take(d); watch() }); loadListening() }
     // For checking the look without a screen: qml6 Main.qml -- <port> <png> [library|playlist id]
     property var args: Qt.application.arguments
@@ -260,15 +284,18 @@ Window {
         return days < 730 ? "A year ago" : Math.floor(days / 365) + " years ago"
     }
 
-    Shortcut { sequence: "1"; onActivated: act("/slot", { slot: "1" }); enabled: !wrap && !settingsOpen }
-    Shortcut { sequence: "2"; onActivated: act("/slot", { slot: "2" }); enabled: !wrap && !settingsOpen }
-    Shortcut { sequence: "Space"; onActivated: act("/toggle"); enabled: !wrap && !settingsOpen }
-    Shortcut { sequence: "Right"; onActivated: act("/next"); enabled: !wrap && !settingsOpen }
-    Shortcut { sequence: "Left"; onActivated: act("/prev"); enabled: !wrap && !settingsOpen }
+    Shortcut { sequence: "1"; onActivated: playSlot("1"); enabled: !modal }
+    Shortcut { sequence: "2"; onActivated: playSlot("2"); enabled: !modal }
+    Shortcut { sequence: "Space"; onActivated: act("/toggle"); enabled: !modal }
+    Shortcut { sequence: "Right"; onActivated: act("/next"); enabled: !modal }
+    Shortcut { sequence: "Left"; onActivated: act("/prev"); enabled: !modal }
+    Shortcut { sequence: "Shift+Right"; onActivated: seekBy(10); enabled: !modal }
+    Shortcut { sequence: "Shift+Left"; onActivated: seekBy(-10); enabled: !modal }
     Shortcut { sequences: ["Right", "Space", "Return"]; enabled: !!wrap && !settingsOpen; onActivated: wrapStep(1) }
     Shortcut { sequence: "Left"; enabled: !!wrap && !settingsOpen; onActivated: wrapStep(-1) }
-    Shortcut { sequence: "Escape"; onActivated: { if (settingsOpen) settingsOpen = false; else if (wrap) wrap = null; else if (confirm.visible) confirm.visible = false; else if (openPlaylist && plPage.pickMode) { plPage.picked = []; plPage.choosing = false } else if (openPlaylist && plFind.text) plFind.text = ""; else if (openPlaylist) openPlaylist = ""; else if (libraryOpen && search.text) search.text = ""; else if (libraryOpen) closeDrawer(); else win.close() } }
-    Shortcut { sequence: "Ctrl+F"; enabled: !settingsOpen; onActivated: { if (openPlaylist) plFind.forceActiveFocus(); else { showDrawer("library"); search.forceActiveFocus() } } }
+    Shortcut { sequence: "Escape"; onActivated: { if (settingsOpen) settingsOpen = false; else if (wrap) wrap = null; else if (confirm.visible) confirm.visible = false; else if (renameField.activeFocus) plPage.cancelRename(); else if (openPlaylist && plPage.pickMode) plPage.stopPicking(); else if (openPlaylist && plFind.text) plFind.text = ""; else if (openPlaylist) openPlaylist = ""; else if (libraryOpen && search.text) search.text = ""; else if (libraryOpen) closeDrawer(); else win.close() } }
+    Shortcut { sequence: "Ctrl+F"; enabled: !modal; onActivated: { if (openPlaylist) plFind.forceActiveFocus(); else { showDrawer("library"); search.forceActiveFocus() } } }
+    Shortcut { sequence: "Ctrl+A"; enabled: !modal && openPlaylist !== "" && tracks.length > 0; onActivated: plPage.pickAll() }
     Shortcut { sequence: "Ctrl+Q"; onActivated: win.close() }
 
     // ------------------------------------------------------------ the sky
@@ -491,9 +518,10 @@ Window {
         anchors { left: parent.left; right: drawer.left; top: parent.top; bottom: nowPlaying.top; margins: 28 }
         Words {
             id: status
-            anchors { left: parent.left; top: parent.top }
-            color: dust; font.pixelSize: 13
-            text: !st ? "Starting the player" : (st.message ? st.message : (!st.hub.url ? "Not synced: no hub set" : (!st.hub.online ? "Offline. Picks up the sync when the hub is back" : "")))
+            // Stops short of the banner and Settings, eliding rather than running under them.
+            anchors { left: parent.left; top: parent.top; right: elseBanner.visible ? elseBanner.left : settingsButton.left; rightMargin: 12 }
+            color: playerGone || (st && st.message) ? starlight : dust; font.pixelSize: 13
+            text: playerGone ? "Can't reach the player. Trying again" : !st ? "Starting the player" : (st.message ? st.message : (!st.hub.url ? "Not synced: no hub set. Add one in Settings" : (!st.hub.online ? "Offline. Picks up the sync when the hub is back" : "")))
         }
         Pill {
             id: settingsButton
@@ -501,7 +529,8 @@ Window {
             label: "Settings"; onClicked: openSettings()
         }
         Rectangle {
-            visible: st && st.elsewhere && st.elsewhere.playing
+            id: elseBanner
+            visible: !!(st && st.elsewhere && st.elsewhere.playing)
             anchors { right: settingsButton.left; rightMargin: 10; top: parent.top }
             height: 44; width: elseRow.implicitWidth + 28; radius: 16; color: panel; border.color: hairline
             Row {
@@ -523,7 +552,7 @@ Window {
                     width: parent.width / 2; height: parent.height
                     // The numeral plays; the name under it opens the playlist (so does a right-click anywhere).
                     MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; acceptedButtons: Qt.LeftButton | Qt.RightButton
-                        onClicked: function (e) { if (e.button === Qt.RightButton) { if (slotItem.pv) showPlaylist(slotItem.pv.id) } else act("/slot", { slot: slotItem.modelData }) } }
+                        onClicked: function (e) { if (e.button === Qt.RightButton) { if (slotItem.pv) showPlaylist(slotItem.pv.id) } else playSlot(slotItem.modelData) } }
                     Wavefronts { anchors.centerIn: numeral; width: numeral.height * 1.3; height: numeral.height * 1.3
                         visible: slotItem.lit; tone: slotColor(slotItem.modelData); toRight: slotItem.modelData === "1" }
                     DotNumeral {
@@ -538,7 +567,7 @@ Window {
                         width: parent.width * 0.86; spacing: 2
                         Text { id: slotName; anchors.horizontalCenter: parent.horizontalCenter; width: Math.min(implicitWidth, parent.width)
                             horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight
-                            text: !slotItem.pv ? "Not set" : (slotItem.pv.name === slotItem.modelData ? slotItem.pv.count + " tracks" : slotItem.pv.name); color: starlight
+                            text: !st ? "" : !slotItem.pv ? "Not set" : (slotItem.pv.name === slotItem.modelData ? slotItem.pv.count + " tracks" : slotItem.pv.name); color: starlight
                             font.family: sans.name; font.pixelSize: 26; font.weight: Font.Medium; font.underline: nameMouse.containsMouse
                             MouseArea { id: nameMouse; anchors.fill: parent; anchors.margins: -6; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                 enabled: !!slotItem.pv; onClicked: showPlaylist(slotItem.pv.id) }
@@ -547,7 +576,8 @@ Window {
                             color: slotItem.lit ? slotColor(slotItem.modelData) : dust
                             text: {
                                 var p = slotItem.pv
-                                if (!p) return "Pick one in All music"
+                                if (!st) return ""
+                                if (!p) return "Click to pick one"
                                 if (slotItem.lit) return "Playing"
                                 if (!p.session) return "Shuffled, from the top"
                                 if (p.session.playing && p.session.device !== st.device) return "Playing on " + p.session.device
@@ -600,11 +630,21 @@ Window {
                 c.fillStyle = Qt.rgba(t.r, t.g, t.b, 0.22); c.beginPath(); c.arc(played, mid, dragging >= 0 ? 12 : 9, 0, Math.PI * 2); c.fill()
                 c.fillStyle = t; c.beginPath(); c.arc(played, mid, 5, 0, Math.PI * 2); c.fill()
             }
+            // Where a click would land, shown above the line while the pointer is over it.
+            property real hoverX: -1
+            Rectangle {
+                visible: spectrum.hoverX >= 0 && spectrum.dragging < 0 && nowPlaying.dur > 0
+                x: Math.max(0, Math.min(spectrum.width - width, spectrum.hoverX - width / 2)); y: -height + 2
+                width: hoverTime.implicitWidth + 14; height: 22; radius: 11; color: panel; border.color: hairline
+                Words { id: hoverTime; anchors.centerIn: parent; font.pixelSize: 12; color: starlight
+                    text: clock(Math.max(0, Math.min(1, spectrum.hoverX / spectrum.width)) * nowPlaying.dur) }
+            }
             MouseArea {
-                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                anchors.fill: parent; cursorShape: Qt.PointingHandCursor; hoverEnabled: true
                 function move(x) { spectrum.dragging = Math.max(0, Math.min(1, x / width)) }
+                onExited: spectrum.hoverX = -1
                 onPressed: function (e) { if (nowPlaying.dur > 0) move(e.x) }
-                onPositionChanged: function (e) { if (pressed && nowPlaying.dur > 0) move(e.x) }
+                onPositionChanged: function (e) { spectrum.hoverX = e.x; if (pressed && nowPlaying.dur > 0) move(e.x) }
                 onReleased: function (e) {
                     if (nowPlaying.dur > 0 && spectrum.dragging >= 0) act("/seek", { position: spectrum.dragging * nowPlaying.dur })
                     spectrum.dragging = -1
@@ -631,19 +671,26 @@ Window {
         anchors { left: parent.left; right: drawer.left; bottom: parent.bottom; leftMargin: 28; rightMargin: 28 }
         height: 48
         Row {
+            id: footerPills
             anchors.verticalCenter: parent.verticalCenter; spacing: 8
-            Repeater {
-                model: [["library", "All music"], ["recent", "Recent"], ["listening", "Listening"]]
-                // A second press on the open one closes the drawer.
-                Pill { required property var modelData; label: modelData[1]
-                    strong: libraryOpen && !openPlaylist && drawerView === modelData[0]
-                    onClicked: { if (strong) closeDrawer(); else showDrawer(modelData[0]) } }
+            Row {
+                id: footerBase; spacing: 8
+                Repeater {
+                    model: [["library", "All music"], ["recent", "Recent"], ["listening", "Listening"]]
+                    // A second press on the open one closes the drawer.
+                    Pill { required property var modelData; label: modelData[1]
+                        strong: libraryOpen && !openPlaylist && drawerView === modelData[0]
+                        onClicked: { if (strong) closeDrawer(); else showDrawer(modelData[0]) } }
+                }
             }
-            Pill { visible: wrapNow > 0; label: "Your " + wrapNow; strong: true; onClicked: openWrapped(wrapNow) }
+            // Steps aside rather than slide under the drawer; Listening has it too.
+            Pill { visible: wrapNow > 0 && footer.width >= footerBase.width + 8 + implicitWidth
+                label: "Your " + wrapNow; strong: true; onClicked: openWrapped(wrapNow) }
         }
+        // Only when there's room beside the buttons; it hides rather than run under them.
         Words { anchors { right: parent.right; verticalCenter: parent.verticalCenter }
-            visible: win.width - drawer.width > 500; color: faint; font.pixelSize: 12
-            text: "1 and 2 play, space pauses, arrows skip" }
+            visible: footer.width - footerPills.width > implicitWidth + 24; color: faint; font.pixelSize: 12
+            text: "1 and 2 play, space pauses, arrows skip, shift+arrows seek" }
     }
 
     // ------------------------------------------------------------ the library drawer
@@ -706,7 +753,7 @@ Window {
             }
             Pill { id: newRow; anchors { left: parent.left; bottom: parent.bottom }
                 label: "New playlist"
-                onClicked: hub("POST", "/api/playlists", { name: "New playlist", tracks: [] }, function (r) { if (r && r.playlist) { showPlaylist(r.playlist.id); renameField.text = ""; renameField.forceActiveFocus() } }) }
+                onClicked: hub("POST", "/api/playlists", { name: "New playlist", tracks: [] }, function (r) { if (r && r.playlist) { showPlaylist(r.playlist.id); plPage.startRename(r.playlist.name) } }) }
         }
 
         Item {
@@ -851,14 +898,44 @@ Window {
                 if (at >= 0) p.splice(at, 1); else p.push(id)
                 picked = p
             }
+            // Everything the list shows (so with a search, just what it found).
+            function pickAll() { choosing = true; picked = shown().map(function (t) { return t.id }) }
+            function stopPicking() { picked = []; choosing = false }
+            // The name is saved on Return or when you click away; Esc puts it back.
+            function startRename(text) { renameField.cancelled = false; renameField.text = text; renameField.forceActiveFocus(); renameField.selectAll() }
+            function cancelRename() { renameField.cancelled = true; renameField.focus = false }
             Text { id: plTitle; width: parent.width; elide: Text.ElideRight
                 visible: !(plPage.custom && renameField.activeFocus)
                 text: plPage.pv ? plPage.pv.name : ""; color: starlight; font.family: sans.name; font.pixelSize: 32; font.weight: Font.Medium
                 MouseArea { anchors.fill: parent; enabled: plPage.custom; cursorShape: plPage.custom ? Qt.IBeamCursor : Qt.ArrowCursor
-                    onClicked: { renameField.text = plPage.pv.name; renameField.forceActiveFocus() } } }
+                    onClicked: plPage.startRename(plPage.pv.name) }
+                ToolTip.visible: plPage.custom && titleHover.hovered; ToolTip.text: "Click to rename"; ToolTip.delay: 600
+                HoverHandler { id: titleHover } }
             TextInput { id: renameField; anchors.top: plTitle.top; width: parent.width; visible: activeFocus; color: starlight
-                font.family: sans.name; font.pixelSize: 32; font.weight: Font.Medium
-                onAccepted: { if (text.trim()) hub("PUT", "/api/playlists/" + openPlaylist, { name: text.trim() }); focus = false } }
+                font.family: sans.name; font.pixelSize: 32; font.weight: Font.Medium; selectByMouse: true
+                selectionColor: faint; selectedTextColor: starlight
+                property bool cancelled: false
+                property string playlist: ""
+                onActiveFocusChanged: {
+                    if (activeFocus) { playlist = openPlaylist; return }
+                    var name = text.trim(), p = view(playlist)
+                    // A playlist made a moment ago may not have reached this window yet: save the name anyway.
+                    if (!cancelled && name && (!p || name !== p.name)) hub("PUT", "/api/playlists/" + playlist, { name: name })
+                    cancelled = false
+                }
+                onAccepted: focus = false }
+            // A click anywhere else on the page ends the rename (and saves it). Clicks on a MouseArea don't
+            // take focus by themselves, so this watches them pass without getting in their way.
+            Item {
+                anchors.fill: parent; z: 100
+                PointHandler {
+                    onActiveChanged: {
+                        if (!active || !renameField.activeFocus) return
+                        var p = renameField.mapFromItem(parent, point.position.x, point.position.y)
+                        if (!renameField.contains(p)) renameField.focus = false
+                    }
+                }
+            }
             Words { id: plSub; anchors.top: plTitle.bottom; color: dust; font.pixelSize: 13; width: parent.width
                 text: !plPage.pv ? "" : counted(plPage.pv.count) + (plPage.pv.mode === "order" ? ", in order" : ", shuffled")
                     + (plPage.custom ? ", made by you" : plPage.pv.kind === "folder" ? ", the folder " + plPage.pv.path : plPage.pv.by ? ", by " + plPage.pv.by : "") }
@@ -920,17 +997,18 @@ Window {
                 Row {
                     anchors { fill: parent; margins: pickBar.tight ? 8 : 10; leftMargin: pickBar.tight ? 10 : 16 }
                     spacing: pickBar.tight ? 5 : 8
+                    IconButton { anchors.verticalCenter: parent.verticalCenter; mark: "close"; tip: "Stop picking (Esc)"; onClicked: plPage.stopPicking() }
                     Words { anchors.verticalCenter: parent.verticalCenter; width: Math.min(implicitWidth, pickBar.tight ? 52 : 90)
                         font.pixelSize: pickBar.tight ? 13 : 15
                         text: plPage.picked.length ? plPage.picked.length + " picked" : "Pick songs" }
                     Item { width: 1; height: 1 }
-                    Pill { visible: plPage.picked.length === 0; label: "Cancel"; compact: pickBar.tight; onClicked: plPage.choosing = false }
-                    Pill { visible: plPage.picked.length > 0 && plPage.custom; label: "Remove"; compact: pickBar.tight
+                    Pill { anchors.verticalCenter: parent.verticalCenter; visible: plPage.picked.length === 0; label: "Pick all"; compact: pickBar.tight; onClicked: plPage.pickAll() }
+                    Pill { anchors.verticalCenter: parent.verticalCenter; visible: plPage.picked.length > 0 && plPage.custom; label: "Remove"; compact: pickBar.tight
                         onClicked: {
                             hub("PUT", "/api/playlists/" + openPlaylist, { remove: plPage.picked }, function () { loadTracks(openPlaylist) })
                             plPage.picked = []; plPage.choosing = false
                         } }
-                    Pill { visible: plPage.picked.length > 0; label: "Delete"; tone: red; compact: pickBar.tight
+                    Pill { anchors.verticalCenter: parent.verticalCenter; visible: plPage.picked.length > 0; label: "Delete"; tone: red; compact: pickBar.tight
                         onClicked: {
                             var ids = plPage.picked.slice()
                             confirm.ask(ids.length === 1 ? "Delete 1 song?" : "Delete " + ids.length + " songs?",
@@ -939,7 +1017,7 @@ Window {
                                     hub("POST", "/api/tracks/delete", { tracks: ids }, function (r) { if (r && r.ok) toast.show("Deleted " + ids.length + (ids.length === 1 ? " song" : " songs")) })
                                 })
                         } }
-                    Pill { visible: plPage.picked.length > 0; label: pickBar.tight ? "Add" : "Add to playlist"; strong: true; compact: pickBar.tight
+                    Pill { anchors.verticalCenter: parent.verticalCenter; visible: plPage.picked.length > 0; label: pickBar.tight ? "Add" : "Add to playlist"; strong: true; compact: pickBar.tight
                         onClicked: { addMenu.trackIds = plPage.picked.slice(); addMenu.popup() } }
                 }
             }
@@ -1024,10 +1102,14 @@ Window {
             contentItem: Text { text: "Pick songs"; color: starlight; font.family: sans.name; font.pixelSize: 14 }
             background: Rectangle { color: parent.highlighted ? "#16131f" : "transparent" }
             onTriggered: plPage.choosing = true }
+        MenuItem { visible: tracks.length > 0; height: visible ? implicitHeight : 0
+            contentItem: Text { text: "Pick all (Ctrl+A)"; color: starlight; font.family: sans.name; font.pixelSize: 14 }
+            background: Rectangle { color: parent.highlighted ? "#16131f" : "transparent" }
+            onTriggered: plPage.pickAll() }
         MenuItem { visible: plPage.custom; height: visible ? implicitHeight : 0
             contentItem: Text { text: "Rename"; color: starlight; font.family: sans.name; font.pixelSize: 14 }
             background: Rectangle { color: parent.highlighted ? "#16131f" : "transparent" }
-            onTriggered: { renameField.text = plPage.pv.name; renameField.forceActiveFocus() } }
+            onTriggered: plPage.startRename(plPage.pv.name) }
         MenuItem { visible: plPage.custom; height: visible ? implicitHeight : 0
             contentItem: Text { text: "Delete playlist"; color: red; font.family: sans.name; font.pixelSize: 14 }
             background: Rectangle { color: parent.highlighted ? "#16131f" : "transparent" }
@@ -1047,13 +1129,25 @@ Window {
             delegate: MenuItem { required property var modelData; text: modelData.name
                 contentItem: Text { text: modelData.name; color: starlight; font.family: sans.name; font.pixelSize: 14 }
                 background: Rectangle { color: parent.highlighted ? "#16131f" : "transparent" }
-                onTriggered: { hub("PUT", "/api/playlists/" + modelData.id, { add: addMenu.trackIds }); addMenu.finish() } }
+                onTriggered: {
+                    var n = addMenu.trackIds.length, name = modelData.name
+                    hub("PUT", "/api/playlists/" + modelData.id, { add: addMenu.trackIds }, function (r) {
+                        if (r && r.ok) toast.show((n === 1 ? "Added to " : "Added " + n + " songs to ") + name)
+                    })
+                    addMenu.finish()
+                } }
             onObjectAdded: function (i, o) { addMenu.insertItem(i, o) }
             onObjectRemoved: function (i, o) { addMenu.removeItem(o) }
         }
+        // A new one opens straight away with its name ready to type over.
         MenuItem { contentItem: Text { text: "A new playlist"; color: dust; font.family: sans.name; font.pixelSize: 14 }
             background: Rectangle { color: parent.highlighted ? "#16131f" : "transparent" }
-            onTriggered: { hub("POST", "/api/playlists", { name: "New playlist", tracks: addMenu.trackIds }); addMenu.finish() } }
+            onTriggered: {
+                hub("POST", "/api/playlists", { name: "New playlist", tracks: addMenu.trackIds }, function (r) {
+                    if (r && r.playlist) { showPlaylist(r.playlist.id); plPage.startRename(r.playlist.name) }
+                })
+                addMenu.finish()
+            } }
     }
 
     Menu {
@@ -1263,11 +1357,14 @@ Window {
                     TextInput {
                         id: hubField; anchors.fill: parent; anchors.margins: 12; color: starlight
                         font.family: sans.name; font.pixelSize: 15; clip: true; selectByMouse: true
+                        selectionColor: faint; selectedTextColor: starlight
                         onAccepted: saveSettings()
                     }
                     Words { anchors.fill: parent; anchors.margins: 12; visible: !hubField.text; color: faint; text: "https://your-hub" }
                 }
-                Words { id: settingsError; width: parent.width; wrapMode: Text.Wrap; elide: Text.ElideNone; color: red; font.pixelSize: 13 }
+                Words { width: parent.width; wrapMode: Text.Wrap; elide: Text.ElideNone; color: faint; font.pixelSize: 12
+                    text: (st ? "Other devices see this computer as " + st.device + ". " : "") + "Leave the address empty to play without syncing." }
+                Words { id: settingsError; width: parent.width; wrapMode: Text.Wrap; elide: Text.ElideNone; color: red; font.pixelSize: 13; visible: text !== "" }
                 Row {
                     anchors.right: parent.right; spacing: 8; topPadding: settingsError.text ? 4 : 10
                     Pill { label: "Cancel"; onClicked: settingsOpen = false }

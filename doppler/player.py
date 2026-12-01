@@ -218,7 +218,10 @@ class Player:
         return (self.hub_state or {}).get("modes", {})
 
     def slots(self) -> dict:
-        slots = dict(core.default_slots(set(core.folders(self.library))))
+        # Worked out again only when the library changes: the tray asks on every report.
+        if getattr(self, "_folder_ids", (None,))[0] is not self.library:
+            self._folder_ids = (self.library, set(core.folders(self.library)))
+        slots = dict(core.default_slots(self._folder_ids[1]))
         slots.update((self.hub_state or {}).get("slots", {}))
         return slots
 
@@ -805,7 +808,7 @@ class Player:
         """The 1 and 2 keys: play that playlist, or pause it if it is what's playing here."""
         playlist = self.slots().get(str(number))
         if not playlist:
-            return {"ok": False, "error": f"no playlist is set for {number}"}
+            return {"ok": False, "error": f"nothing is on key {number} yet", "unset": True}
         if self.playing and self.current == playlist:
             return self.pause()
         return self.play(playlist)
@@ -1099,8 +1102,10 @@ class Player:
 
     def mpris_state(self) -> dict:
         track = self.order[self.index] if self.current and 0 <= self.index < len(self.order) else None
+        custom = self.custom()
+        slots = {k: core.playlist_name(v, custom) for k, v in self.slots().items() if v}
         return {"playing": self.playing, "loaded": bool(track), "track": self._track_view(track),
-                "position": self.position(), "index": self.index}
+                "position": self.position(), "index": self.index, "slots": slots}
 
 
 class Api(BaseHTTPRequestHandler):

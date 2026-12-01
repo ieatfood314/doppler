@@ -18,7 +18,9 @@ HELP = """doppler: two playlists, one keypress, the same place on every device
   doppler 1 | 2            play that playlist where it was left, or pause it if it's playing
   doppler toggle           play or pause
   doppler next | prev      skip
+  doppler seek TIME        jump to 1:30, or move by +10 or -10 seconds
   doppler play NAME        play a folder, artist, album or playlist you made, by name
+  doppler key 1|2 NAME     put a folder, artist, album or playlist you made on key 1 or 2
   doppler status           what's playing, here and elsewhere
   doppler listening        how much you listened each month (add 2026-11 for one month)
   doppler wrapped          your year in music (add 2025 for another year)
@@ -82,6 +84,9 @@ def status():
     if other and other.get("track"):
         mark = "playing" if other["playing"] else "paused"
         print(f"{other['device']} is {mark}: {other['track']['title']} ({other['name']})")
+    names = {p["id"]: p["name"] for p in state.get("playlists", [])}
+    keys = [f"{k} = {names.get(state['slots'].get(k), 'nothing yet')}" for k in ("1", "2")]
+    print("keys: " + ", ".join(keys))
     hub = state["hub"]
     print(f"hub: {hub['url'] or 'none'}" + ("" if hub["online"] or not hub["url"] else " (unreachable)"))
     if state.get("message"):
@@ -147,15 +152,88 @@ def wrapped(year: str | None = None):
         print(f"  {i}  {t['artist'] + ' - ' if t['artist'] else ''}{t['title']}  ({t['plays']} plays, {hours(t['seconds'])})")
 
 
+KINDS = {"folder": "folder", "custom": "playlist", "artist": "artist", "album": "album"}
+
+
+def described(p: dict) -> str:
+    """A playlist as the command names it: "Selected Ambient Works (album by Aphex Twin)"."""
+    kind = KINDS.get(p.get("kind"), "playlist")
+    return f"{p['name']} ({kind}{' by ' + p['by'] if p.get('by') else ''})"
+
+
+def find_playlist(name: str, playlists: list) -> tuple[dict | None, list]:
+    """The playlist a name means, and the other ones it could have meant (or the nearest names, when
+    nothing matches). A whole name beats a part of one, and an earlier kind beats a later one."""
+    import difflib
+    wanted = name.casefold().strip()
+    exact = [p for p in playlists if wanted in (p["name"].casefold(), p["path"].casefold(), p["id"].casefold())]
+    close = exact or [p for p in playlists if wanted in p["name"].casefold()]
+    if close:
+        return close[0], close[1:]
+    names = {p["name"].casefold(): p for p in playlists}
+    return None, [names[n] for n in difflib.get_close_matches(wanted, list(names), n=4, cutoff=0.6)]
+
+
+def pick_named(name: str, state: dict) -> dict:
+    found, others = find_playlist(name, state["playlists"])
+    if found:
+        return found
+    if others:
+        sys.exit(f"doppler: nothing called {name!r}. Did you mean " + " or ".join(repr(p["name"]) for p in others) + "?")
+    sys.exit(f"doppler: nothing called {name!r}. Folders: " +
+             ", ".join(p["name"] for p in state["playlists"] if p["kind"] == "folder" and "/" not in p["path"] and p["path"]))
+
+
 def play_named(name: str):
     state = ask("/state")
-    wanted = name.casefold()
-    exact = [p for p in state["playlists"] if wanted in (p["name"].casefold(), p["path"].casefold(), p["id"].casefold())]
-    close = exact or [p for p in state["playlists"] if wanted in p["name"].casefold()]
-    if not close:
-        sys.exit(f"doppler: no playlist called {name!r}. Folders: " +
-                 ", ".join(p["name"] for p in state["playlists"] if "/" not in p["path"] and p["path"]))
-    show(ask("/play", {"playlist": close[0]["id"]}))
+    found, others = find_playlist(name, state["playlists"])
+    found = found or pick_named(name, state)
+    show(ask("/play", {"playlist": found["id"]}))
+    print("Playing " + described(found))
+    if others:
+        print("  also matches: " + ", ".join(described(p) for p in others[:4]) + (", ..." if len(others) > 4 else ""))
+
+
+def set_key(slot: str, name: str):
+    if slot not in ("1", "2"):
+        sys.exit("doppler: the keys are 1 and 2")
+    state = ask("/state")
+    found = pick_named(name, state)
+    reply = ask("/hub", {"method": "PUT", "path": "/api/slots", "body": {slot: found["id"]}})
+    show(reply)
+    print(f"Key {slot} plays {described(found)}")
+
+
+def seek_target(spec: str, position: float, duration: float) -> float:
+    """Where `doppler seek` goes: "1:30" or "90" is from the start, "+10" and "-10" move from here."""
+    text = spec.strip()
+    relative = text[:1] in ("+", "-")
+    sign = -1 if text.startswith("-") else 1
+    body = text[1:] if relative else text
+    try:
+        parts = [float(x) for x in body.split(":")]
+    except ValueError:
+        raise ValueError(f"can't read {spec!r} as a time; try 1:30, +10 or -10") from None
+    if not parts or len(parts) > 3 or any(x < 0 for x in parts):
+        raise ValueError(f"can't read {spec!r} as a time; try 1:30, +10 or -10")
+    seconds = 0.0
+    for x in parts:
+        seconds = seconds * 60 + x
+    target = position + sign * seconds if relative else seconds
+    if duration > 0:
+        target = min(target, max(0.0, duration - 1))
+    return max(0.0, target)
+
+
+def seek(spec: str):
+    state = ask("/state")
+    if not state.get("track"):
+        sys.exit("doppler: nothing is loaded on this computer")
+    try:
+        target = seek_target(spec, state["position"], state["track"].get("duration") or 0)
+    except ValueError as error:
+        sys.exit(f"doppler: {error}")
+    show(ask("/seek", {"position": target}))
 
 
 def open_ui():
@@ -188,14 +266,20 @@ def main(argv=None):
         print(HELP)
         return
     command, rest = argv[0], argv[1:]
-    if command in ("1", "2"):
-        show(ask("/slot", {"slot": command}))
-    elif command == "slot" and rest:
-        show(ask("/slot", {"slot": rest[0]}))
+    if command in ("1", "2") or (command == "slot" and rest):
+        slot = command if command in ("1", "2") else rest[0]
+        reply = ask("/slot", {"slot": slot})
+        if isinstance(reply, dict) and reply.get("ok") is False and reply.get("unset"):
+            sys.exit(f"doppler: nothing is on key {slot} yet. Put something there with: doppler key {slot} NAME")
+        show(reply)
     elif command in ("toggle", "pause", "resume", "next", "prev"):
         show(ask("/" + command, {}))
+    elif command == "seek" and rest:
+        seek(rest[0])
     elif command == "play" and rest:
         play_named(" ".join(rest))
+    elif command == "key" and len(rest) >= 2:
+        set_key(rest[0], " ".join(rest[1:]))
     elif command == "status":
         status()
     elif command in ("listening", "stats"):

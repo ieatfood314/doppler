@@ -462,22 +462,25 @@ Window {
         }
     }
 
-    component Wavefronts: Canvas {
+    component Wavefronts: Item {
         id: waves
         property color tone: red
         property bool toRight: true
         property real phase: 0
         NumberAnimation on phase { from: 0; to: 1; duration: 2600; loops: Animation.Infinite; running: waves.visible }
-        onPhaseChanged: requestPaint()
-        onPaint: {
-            var c = getContext("2d"); c.reset()
-            var m = Math.min(width, height), n = 6
-            for (var i = 0; i < n; i++) {
-                var p = ((i / n) + phase) % 1
-                var r = m * 0.16 + p * m * 0.34
-                var cx = width / 2 - (toRight ? 1 : -1) * m * 0.2 * p
-                c.strokeStyle = Qt.rgba(tone.r, tone.g, tone.b, (1 - p) * 0.55); c.lineWidth = 1.3
-                c.beginPath(); c.arc(cx, height / 2, r, 0, Math.PI * 2); c.stroke()
+        // Native rings keep a playing window cheap; repainting this many large arcs in JS pegged a core.
+        Repeater {
+            model: 6
+            delegate: Rectangle {
+                required property int index
+                readonly property real m: Math.min(waves.width, waves.height)
+                readonly property real p: ((index / 6) + waves.phase) % 1
+                readonly property real r: m * 0.16 + p * m * 0.34
+                readonly property real cx: waves.width / 2 - (waves.toRight ? 1 : -1) * m * 0.2 * p
+                x: cx - r; y: waves.height / 2 - r; width: r * 2; height: r * 2; radius: r
+                color: "transparent"
+                border.color: Qt.rgba(waves.tone.r, waves.tone.g, waves.tone.b, (1 - p) * 0.55); border.width: 1.3
+                antialiasing: true
             }
         }
     }

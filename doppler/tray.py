@@ -28,18 +28,12 @@ def track_text(state: dict) -> str:
 
 class Tray:
     def __init__(self, player):
-        import gi
-        gi.require_version("Gtk", "3.0")
-        try:
-            gi.require_version("AyatanaAppIndicator3", "0.1")
-            from gi.repository import AyatanaAppIndicator3 as AppIndicator
-        except ValueError:
-            gi.require_version("AppIndicator3", "0.1")
-            from gi.repository import AppIndicator3 as AppIndicator
-        from gi.repository import GLib, Gtk
+        # Importing Gtk can initialize Wayland. Keep it off this thread: MPRIS's GLib loop is already
+        # running, and two threads entering GDK at once can spin forever before the player even starts.
+        from gi.repository import GLib
         self.GLib = GLib
-        self.Gtk = Gtk
-        self.AppIndicator = AppIndicator
+        self.Gtk = None
+        self.AppIndicator = None
         self.player = player
         self.state = player.mpris_state()
         self.icon = None
@@ -50,6 +44,17 @@ class Tray:
 
     # AppIndicator and GTK objects live on MPRIS's GLib thread.
     def _start(self):
+        if self.Gtk is None:
+            import gi
+            gi.require_version("Gtk", "3.0")
+            try:
+                gi.require_version("AyatanaAppIndicator3", "0.1")
+                from gi.repository import AyatanaAppIndicator3 as AppIndicator
+            except ValueError:
+                gi.require_version("AppIndicator3", "0.1")
+                from gi.repository import AppIndicator3 as AppIndicator
+            from gi.repository import Gtk
+            self.Gtk, self.AppIndicator = Gtk, AppIndicator
         Gtk, AppIndicator = self.Gtk, self.AppIndicator
         if not Gtk.init_check()[0]:
             if not self.display_warning:

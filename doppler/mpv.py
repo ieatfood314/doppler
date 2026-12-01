@@ -26,7 +26,8 @@ def arguments(socket_path: str, extra=()) -> list[str]:
         "--gapless-audio=weak", "--prefetch-playlist=yes",
         "--audio-client-name=doppler", "--title=doppler",
         "--keep-open=no", "--loop-playlist=no", "--load-scripts=no", "--ytdl=no", "--osc=no",
-        "--network-timeout=15", "--demuxer-max-bytes=24MiB", "--demuxer-max-back-bytes=4MiB",
+        # A high-resolution FLAC can be over 100 MiB; enough cache to ride out a Wi-Fi roam or dropout.
+        "--network-timeout=15", "--demuxer-max-bytes=256MiB", "--demuxer-max-back-bytes=4MiB",
         *extra,
     ]
 

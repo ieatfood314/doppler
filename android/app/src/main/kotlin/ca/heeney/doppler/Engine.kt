@@ -781,7 +781,7 @@ class Engine private constructor(private val context: Context) {
     }
 
     fun slot(n: String): Boolean {
-        val playlist = slots()[n] ?: run { say("Nothing is set for $n"); publish(); return false }
+        val playlist = slots()[n] ?: run { say("Nothing is on key $n yet. Choose one in the app"); publish(); return false }
         if (playing && current == playlist) {
             pause()
             return true
@@ -1191,6 +1191,12 @@ class Engine private constructor(private val context: Context) {
 
     fun clearMessage() {
         say("")
+        publish()
+    }
+
+    /** A short confirmation from the screens ("Added to Rainy day"), shown like any other message. */
+    fun tell(text: String) {
+        say(text)
         publish()
     }
 

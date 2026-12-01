@@ -75,8 +75,15 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -131,8 +138,22 @@ fun App(engine: Engine, askFiles: () -> Unit, opening: String? = null, opened: (
                 Screen.Settings -> SettingsPage(engine, state, askFiles, back = { stack.removeAt(stack.lastIndex) })
             }
         }
+        // Home has its own line for these. Everywhere else, errors and confirmations ("Added to ...",
+        // "Can't reach the hub, so that wasn't saved") used to go unseen.
+        if (screen !is Screen.Home && screen !is Screen.Wrapped && state.message.isNotEmpty())
+            Notice(state.message, Modifier.align(Alignment.BottomCenter)) { engine.clearMessage() }
         state.askSpeaker?.let { SpeakerQuestion(it, state) { yes -> engine.answerSpeaker(yes) } }
     }
+}
+
+/** A message at the foot of the screen; it goes by itself, or with a tap. */
+@Composable
+private fun Notice(text: String, modifier: Modifier, dismiss: () -> Unit) {
+    Text(text, modifier.navigationBarsPadding().imePadding().padding(horizontal = 22.dp, vertical = 18.dp)
+        .clip(RoundedCornerShape(20.dp)).background(Palette.Panel).border(1.dp, Palette.Hairline, RoundedCornerShape(20.dp))
+        .clickable(onClick = dismiss).semantics { liveRegion = LiveRegionMode.Polite }
+        .padding(horizontal = 18.dp, vertical = 12.dp),
+        color = Palette.Starlight, size = 14, maxLines = 3)
 }
 
 // ---------------------------------------------------------------- the sky
@@ -220,7 +241,8 @@ private fun TopLine(engine: Engine, state: UiState, open: (Screen) -> Unit) {
     }
     Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
         story?.let { Box(Modifier.padding(end = 10.dp)) { Pill("Your $it", strong = true) { open(Screen.Wrapped(it)) } } }
-        Text(line, Modifier.weight(1f), color = Palette.Dust, size = 13, maxLines = 1)
+        // Two lines, so why the music stopped isn't cut off at the most useful part.
+        Text(line, Modifier.weight(1f), color = Palette.Dust, size = 13, maxLines = 2)
         Box(Modifier.offset(x = 10.dp)) { IconButton("Settings", { open(Screen.Settings) }) { c -> drawGear(c) } }
     }
 }
@@ -248,14 +270,20 @@ private fun SlotBlock(engine: Engine, state: UiState, slot: String, modifier: Mo
     val lit = state.playing && state.playlist == id && id != null
     val color = Palette.slot(slot)
     val right = slot == "2"
+    // Nothing on this key (or what was on it is gone): a tap goes where one can be chosen, not to an error.
+    val unset = id == null || (state.libraryCount > 0 && view == null)
+    val choose = {
+        open(Screen.Library)
+        engine.tell("Open any playlist and tap its $slot to put it on this key")
+    }
     BoxWithConstraints(modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp))
-        .combinedClickable(onClick = { engine.slot(slot) }, onLongClick = { id?.let { open(Screen.Playlist(it)) } })
+        .combinedClickable(onClick = { if (unset) choose() else engine.slot(slot) }, onLongClick = { id?.let { open(Screen.Playlist(it)) } })
         .semantics { contentDescription = if (lit) "Pause ${view?.name ?: slot}" else "Play ${view?.name ?: slot}" }) {
         val numeral = (maxHeight.value * 0.92f).coerceAtMost(maxWidth.value * 0.62f)
         if (lit) Wavefronts(color, towardRight = !right, Modifier.size((numeral * 1.25f).dp).align(if (right) Alignment.CenterEnd else Alignment.CenterStart))
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = if (right) Arrangement.End else Arrangement.Start) {
-            val openIt = { id?.let { open(Screen.Playlist(it)) }; Unit }
+            val openIt = { if (view != null) open(Screen.Playlist(view.id)) else choose() }
             if (right) SlotWords(state, slot, view, lit, color, TextAlign.End, Modifier.weight(1f).padding(end = 6.dp), openIt)
             DotNumeral(slot, (numeral * 0.78f).dp, if (lit) color else Palette.Starlight.copy(alpha = if (state.playing) 0.42f else 0.88f),
                 lit, animate = !reducedMotion(LocalContext.current), modifier = Modifier.padding(horizontal = 10.dp))
@@ -270,8 +298,9 @@ private fun SlotWords(state: UiState, slot: String, view: PlaylistView?, lit: Bo
     // The numeral plays; the words open the playlist (and so does a long-press anywhere).
     val end = align == TextAlign.End
     Box(modifier, contentAlignment = if (end) Alignment.CenterEnd else Alignment.CenterStart) {
-    Column(Modifier.clip(RoundedCornerShape(14.dp)).clickable(enabled = view != null, onClick = openIt)
-        .semantics { contentDescription = "Open ${view?.name ?: slot}" }.padding(horizontal = 6.dp, vertical = 8.dp),
+    Column(Modifier.clip(RoundedCornerShape(14.dp)).clickable(onClick = openIt)
+        .semantics { contentDescription = if (view == null) "Choose a playlist for $slot" else "Open ${view.name}" }
+        .padding(horizontal = 6.dp, vertical = 8.dp),
         horizontalAlignment = if (end) Alignment.End else Alignment.Start) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(when { view == null -> "Not set"; view.name == slot -> "${view.count} tracks"; else -> view.name },
@@ -279,7 +308,7 @@ private fun SlotWords(state: UiState, slot: String, view: PlaylistView?, lit: Bo
             if (view != null) Canvas(Modifier.padding(start = 8.dp, top = 3.dp).size(8.dp, 13.dp)) { drawChevron(Palette.Dust) }
         }
         val note = when {
-            view == null -> "Choose one in All music"
+            view == null -> "Tap to choose one"
             lit -> "Playing"
             state.starting && state.pending == view.id -> "Starting"
             view.lastTrack == null -> "Shuffled, from the top"
@@ -356,7 +385,14 @@ fun SeekBar(position: Long, duration: Long, accent: Color, modifier: Modifier, s
                 onDragCancel = { dragging = null },
             ) { change, _ -> dragging = (change.position.x / size.width).coerceIn(0f, 1f) }
         }
-        .semantics { contentDescription = "Position ${clock(position)} of ${clock(duration)}" }) {
+        .semantics {
+            contentDescription = "Position ${clock(position)} of ${clock(duration)}"
+            // A slider to TalkBack too, so the volume keys or a swipe can move through the song.
+            if (duration > 0) {
+                progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
+                setProgress { target -> seek((target.coerceIn(0f, 1f) * duration).toLong()); true }
+            }
+        }) {
         val mid = size.height / 2
         val band = 4.dp.toPx()
         val played = size.width * fraction
@@ -427,7 +463,7 @@ private fun Library(engine: Engine, state: UiState, open: (Screen) -> Unit, back
             val sub = if (state.libraryCount == 0) "Nothing yet: the library comes from the hub"
             else "${state.libraryCount} tracks, ${state.localCount} of them on this phone"
             Text(sub, color = Palette.Dust, size = 14, modifier = Modifier.padding(bottom = 16.dp))
-            Field(query, { query = it }, "Find a song, artist or album")
+            Field(query, { query = it }, "Find a song, artist or album", clear = { query = "" })
             if (q.length < 2 && state.libraryCount > 0) Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Pill("Artists") { open(Screen.Browse("artist")) }
                 Pill("Albums") { open(Screen.Browse("album")) }
@@ -443,7 +479,7 @@ private fun Library(engine: Engine, state: UiState, open: (Screen) -> Unit, back
             items(matches, key = { "m" + it.id }) { t ->
                 TrackRow(engine, t, state.track?.id == t.id, selected = false, onClick = {
                     engine.requestPlay("f:" + t.id.substringBeforeLast("/", ""), t.id)
-                }, onLong = {}, onMore = { acting = t })
+                }, onLong = { acting = t }, onMore = { acting = t })
             }
         } else {
             item { Section("Folders") }
@@ -505,7 +541,7 @@ private fun RecentPage(engine: Engine, state: UiState, open: (Screen) -> Unit, b
         if (songs.isNotEmpty()) item { Section("Songs") }
         items(songs, key = { "s" + it.id }) { t ->
             TrackRow(engine, t, state.track?.id == t.id, selected = false, note = ago(engine.playsOf(t.id).last),
-                onClick = { engine.requestPlay("f:" + t.id.substringBeforeLast("/", ""), t.id) }, onLong = {}, onMore = { acting = t })
+                onClick = { engine.requestPlay("f:" + t.id.substringBeforeLast("/", ""), t.id) }, onLong = { acting = t }, onMore = { acting = t })
         }
         item { Spacer(Modifier.height(40.dp)) }
     }
@@ -562,7 +598,7 @@ private fun ListeningPage(engine: Engine, state: UiState, open: (Screen) -> Unit
         items(m.top, key = { "s" + it.first }) { (id, seconds, _) ->
             val t = engine.track(id) ?: return@items
             TrackRow(engine, t, state.track?.id == t.id, selected = false, note = hoursMinutes(seconds),
-                onClick = { engine.requestPlay("f:" + t.id.substringBeforeLast("/", ""), t.id) }, onLong = {}, onMore = { acting = t })
+                onClick = { engine.requestPlay("f:" + t.id.substringBeforeLast("/", ""), t.id) }, onLong = { acting = t }, onMore = { acting = t })
         }
         if (loaded && m.seconds == 0L) item {
             Text("Nothing heard in $monthName", color = Palette.Dust, size = 15, modifier = Modifier.padding(vertical = 26.dp))
@@ -762,7 +798,10 @@ private fun TrackMenu(engine: Engine, state: UiState, t: Track, playlist: String
             if (engine.canPlayNext(t.id)) SheetItem("Play next") { engine.playNext(t.id); dismiss() }
             SheetItem("Add to playlist") { step = "add" }
             if (view?.custom == true) SheetItem("Remove from ${view.name}") {
-                engine.hubEdit("PUT", "/api/playlists/${view.id}", JSONObject().put("remove", JSONArray(listOf(t.id))))
+                val name = view.name
+                engine.hubEdit("PUT", "/api/playlists/${view.id}", JSONObject().put("remove", JSONArray(listOf(t.id)))) { r ->
+                    if (r?.optBoolean("ok") == true) engine.tell("Removed from $name")
+                }
                 dismiss()
             }
             val artist = state.playlists.firstOrNull { it.kind == "artist" && it.name.equals(t.artist, true) && it.id != playlist }
@@ -856,6 +895,12 @@ private fun PlaylistPage(engine: Engine, state: UiState, id: String, open: (Scre
     var picking by rememberSaveable(id) { mutableStateOf(false) }
     val pickMode = picking || selected.isNotEmpty()
     val custom = view?.custom == true
+    // Everything the list shows, so with a search on, just what it found.
+    fun pickAll() {
+        picking = true
+        selected.clear()
+        selected.addAll(shown.map { it.id })
+    }
     BackHandler(searching) { searching = false; find = "" }
     BackHandler(pickMode) { selected.clear(); picking = false }
     Box(Modifier.fillMaxSize()) {
@@ -919,18 +964,25 @@ private fun PlaylistPage(engine: Engine, state: UiState, id: String, open: (Scre
         }
         if (pickMode) {
             Row(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(16.dp).fillMaxWidth().clip(RoundedCornerShape(22.dp))
-                .background(Palette.Panel).border(1.dp, Palette.Hairline, RoundedCornerShape(22.dp)).padding(12.dp),
+                .background(Palette.Panel).border(1.dp, Palette.Hairline, RoundedCornerShape(22.dp)).padding(start = 2.dp, top = 8.dp, bottom = 8.dp, end = 10.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // A way out that's always there, not only the back gesture.
+                IconButton("Stop picking", { selected.clear(); picking = false }, tint = Palette.Dust) { c -> drawClose(c) }
                 Text(if (selected.isEmpty()) "Tap songs to pick them" else "${selected.size} picked", color = Palette.Starlight, size = 15,
-                    modifier = Modifier.weight(1f).padding(start = 6.dp))
-                if (selected.isEmpty()) Pill("Cancel") { picking = false }
+                    modifier = Modifier.weight(1f), maxLines = 1)
+                if (selected.isEmpty()) Pill("Pick all") { pickAll() }
                 else {
                     if (custom) Pill("Remove") {
-                        engine.hubEdit("PUT", "/api/playlists/$id", JSONObject().put("remove", JSONArray(selected.toList())))
+                        val n = selected.size
+                        val name = view?.name ?: "the playlist"
+                        engine.hubEdit("PUT", "/api/playlists/$id", JSONObject().put("remove", JSONArray(selected.toList()))) { r ->
+                            if (r?.optBoolean("ok") == true) engine.tell(if (n == 1) "Removed from $name" else "Removed $n songs from $name")
+                        }
                         selected.clear(); picking = false
                     }
                     Pill("Delete", color = Palette.Red) { deletingSongs = true }
-                    Pill("Add to playlist", true) { adding = true }
+                    // Short, so the row still fits a narrow phone with Remove there too.
+                    Pill("Add", true) { adding = true }
                 }
             }
         }
@@ -956,6 +1008,7 @@ private fun PlaylistPage(engine: Engine, state: UiState, id: String, open: (Scre
             engine.setMode(id, if (view?.mode == "order") "shuffle" else "order")
         }
         if (tracks.isNotEmpty()) SheetItem("Pick songs") { more = false; picking = true }
+        if (tracks.isNotEmpty()) SheetItem("Pick all") { more = false; pickAll() }
         if (custom) {
             SheetItem("Rename") { more = false; renaming = true }
             SheetItem("Delete", Palette.Red) { more = false; confirmDelete = true }
@@ -975,7 +1028,8 @@ private fun PlaylistPage(engine: Engine, state: UiState, id: String, open: (Scre
     }
     if (confirmDelete && view != null) Ask("Delete ${view.name}?", "The songs stay in your library; only this list goes.", "Delete", { confirmDelete = false }) {
         confirmDelete = false
-        engine.hubEdit("DELETE", "/api/playlists/$id", null)
+        val name = view.name
+        engine.hubEdit("DELETE", "/api/playlists/$id", null) { r -> if (r?.optBoolean("ok") == true) engine.tell("Deleted $name") }
         back()
     }
 }
@@ -1058,29 +1112,39 @@ private fun AddDialog(engine: Engine, state: UiState, tracks: List<String>, dism
     var moving by remember { mutableStateOf<PlaylistView?>(null) }
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
-    fun save(method: String, path: String, body: JSONObject) {
+    val songs = if (tracks.size == 1) "this song" else "${tracks.size} songs"
+    // [said] is the confirmation once the hub has it.
+    fun save(method: String, path: String, body: JSONObject, said: String) {
         saving = true
         error = ""
         engine.hubEdit(method, path, body, onError = { error = it }) { r ->
             saving = false
-            if (r?.optBoolean("ok") == true) done()
+            if (r?.optBoolean("ok") == true) {
+                engine.tell(said)
+                done()
+            }
         }
     }
     if (naming) {
         NameDialog("New playlist", "", "Make it", { if (!saving) dismiss() }, saving, error) { name ->
-            save("POST", "/api/playlists", JSONObject().put("name", name).put("tracks", JSONArray(tracks)))
+            save("POST", "/api/playlists", JSONObject().put("name", name).put("tracks", JSONArray(tracks)),
+                "Made $name with ${if (tracks.size == 1) "1 song" else "${tracks.size} songs"}")
         }
         return
     }
     val folders = state.playlists.filter { it.kind == "folder" && it.path.isNotEmpty() }
     Sheet({ if (!saving) dismiss() }) {
-        Text("Add ${tracks.size} to", color = Palette.Starlight, size = 22, family = Type.Display, modifier = Modifier.padding(bottom = 10.dp))
+        Text("Add $songs to", color = Palette.Starlight, size = 22, family = Type.Display, modifier = Modifier.padding(bottom = 6.dp))
         Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+            // Two different things, so they're labelled: a playlist only lists the song, a folder moves its file.
+            if (state.customs.isNotEmpty()) Label("Your playlists", Modifier.padding(top = 8.dp))
             for (c in state.customs) {
                 Text(c.name, Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(enabled = !saving) {
-                    save("PUT", "/api/playlists/${c.id}", JSONObject().put("add", JSONArray(tracks)))
+                    save("PUT", "/api/playlists/${c.id}", JSONObject().put("add", JSONArray(tracks)),
+                        if (tracks.size == 1) "Added to ${c.name}" else "Added ${tracks.size} songs to ${c.name}")
                 }.padding(vertical = 12.dp), color = Palette.Starlight, size = 16)
             }
+            if (folders.isNotEmpty()) Label("Or move into a folder", Modifier.padding(top = 14.dp))
             for (folder in folders) {
                 Text(folder.path, Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                     .clickable(enabled = !saving) { moving = folder }.padding(vertical = 12.dp), color = Palette.Starlight, size = 16)
@@ -1095,7 +1159,8 @@ private fun AddDialog(engine: Engine, state: UiState, tracks: List<String>, dism
         Ask(if (one) "Move this song to ${folder.name}?" else "Move ${tracks.size} songs to ${folder.name}?",
             (if (one) "Its file moves into " else "Their files move into ") + "${folder.path} on the hub.", "Move", { moving = null }) {
             moving = null
-            save("POST", "/api/tracks/move", JSONObject().put("folder", folder.path).put("tracks", JSONArray(tracks)))
+            save("POST", "/api/tracks/move", JSONObject().put("folder", folder.path).put("tracks", JSONArray(tracks)),
+                if (one) "Moved to ${folder.path}" else "Moved ${tracks.size} songs to ${folder.path}")
         }
     }
 }
@@ -1108,17 +1173,39 @@ private fun SettingsPage(engine: Engine, state: UiState, askFiles: () -> Unit, b
     var device by rememberSaveable { mutableStateOf(state.device) }
     val context = LocalContext.current
     val stops = remember(state.message) { engine.store.stops() }
+    var problem by remember { mutableStateOf("") }
+    val changed = hub.trim().trimEnd('/') != state.hubUrl || device.trim() != state.device
+    fun save() {
+        val url = hub.trim().trimEnd('/')
+        val name = device.trim()
+        problem = when {
+            url.isNotEmpty() && !url.startsWith("https://") && !url.startsWith("http://") -> "Start the address with https:// or http://"
+            name.isEmpty() -> "Give the phone a name"
+            else -> ""
+        }
+        if (problem.isNotEmpty()) return
+        // Saving with nothing changed still reconnects, so it doubles as "try the hub again".
+        engine.setHub(url, name)
+        engine.tell(when {
+            url.isEmpty() -> "Saved. Not syncing"
+            url == state.hubUrl && name == state.device -> "Trying the hub again"
+            else -> "Saved. Connecting to the hub"
+        })
+        hub = url
+        device = name
+    }
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding().verticalScroll(rememberScrollState())
         .padding(horizontal = 22.dp)) {
         Header("Settings", back)
         Label("Hub address")
-        Field(hub, { hub = it }, "https://doppler.example.ts.net")
-        Text(if (state.hubOnline) "Connected" else if (state.hubUrl.isBlank()) "Not set" else "Can't reach it right now",
+        Field(hub, { hub = it; problem = "" }, "https://doppler.example.ts.net", done = { save() })
+        Text(if (state.hubOnline) "Connected" else if (state.hubUrl.isBlank()) "Not set: leave it empty to play without syncing" else "Can't reach it right now",
             color = Palette.Faint, size = 12, modifier = Modifier.padding(top = 6.dp, bottom = 18.dp))
         Label("This phone's name")
-        Field(device, { device = it }, "phone")
+        Field(device, { device = it; problem = "" }, "phone", done = { save() })
         Text("Your other devices see this when the phone is playing", color = Palette.Faint, size = 12, modifier = Modifier.padding(top = 6.dp, bottom = 18.dp))
-        Pill("Save", true) { engine.setHub(hub, device) }
+        if (problem.isNotEmpty()) Text(problem, color = Palette.Red, size = 14, modifier = Modifier.padding(bottom = 12.dp))
+        Pill("Save", strong = changed) { save() }
         Spacer(Modifier.height(28.dp))
         Label("Music on this phone")
         if (LocalFiles.allowed(context)) {
@@ -1325,8 +1412,8 @@ private fun Section(title: String) {
 }
 
 @Composable
-private fun Label(title: String) {
-    Text(title, color = Palette.Dust, size = 13, weight = FontWeight.Medium, modifier = Modifier.padding(bottom = 6.dp))
+private fun Label(title: String, modifier: Modifier = Modifier) {
+    Text(title, color = Palette.Dust, size = 13, weight = FontWeight.Medium, modifier = modifier.padding(bottom = 6.dp))
 }
 
 @Composable
@@ -1337,14 +1424,21 @@ private fun Pill(label: String, strong: Boolean = false, color: Color = Palette.
         .padding(horizontal = 15.dp, vertical = 9.dp), color = color, size = 14, weight = FontWeight.Medium)
 }
 
+/** A text field. [done] runs from the keyboard's Done key; [clear], when given, adds an × once there's text. */
 @Composable
-private fun Field(value: String, change: (String) -> Unit, hint: String, modifier: Modifier = Modifier) {
-    Box(modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Palette.Panel).border(1.dp, Palette.Hairline, RoundedCornerShape(14.dp))
-        .padding(horizontal = 14.dp, vertical = 13.dp)) {
-        if (value.isEmpty()) Text(hint, color = Palette.Faint, size = 16, maxLines = 1)
-        BasicTextField(value, change, singleLine = true, cursorBrush = SolidColor(Palette.Starlight),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-            textStyle = TextStyle(fontFamily = Type.Sans, fontSize = 16.sp, color = Palette.Starlight), modifier = Modifier.fillMaxWidth())
+private fun Field(value: String, change: (String) -> Unit, hint: String, modifier: Modifier = Modifier,
+                  done: (() -> Unit)? = null, clear: (() -> Unit)? = null) {
+    val keyboard = LocalSoftwareKeyboardController.current
+    Row(modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Palette.Panel).border(1.dp, Palette.Hairline, RoundedCornerShape(14.dp))
+        .padding(start = 14.dp, end = if (clear != null && value.isNotEmpty()) 2.dp else 14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f).padding(vertical = 13.dp)) {
+            if (value.isEmpty()) Text(hint, color = Palette.Faint, size = 16, maxLines = 1)
+            BasicTextField(value, change, singleLine = true, cursorBrush = SolidColor(Palette.Starlight),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { keyboard?.hide(); done?.invoke() }),
+                textStyle = TextStyle(fontFamily = Type.Sans, fontSize = 16.sp, color = Palette.Starlight), modifier = Modifier.fillMaxWidth())
+        }
+        if (clear != null && value.isNotEmpty()) IconButton("Clear", clear, tint = Palette.Dust) { c -> drawClose(c) }
     }
 }
 
@@ -1371,14 +1465,33 @@ private fun Ask(title: String, body: String, ok: String, dismiss: () -> Unit, ca
 @Composable
 private fun NameDialog(title: String, start: String, ok: String, dismiss: () -> Unit, busy: Boolean = false, error: String = "",
                        done: (String) -> Unit) {
-    var name by remember { mutableStateOf(start) }
+    // The keyboard comes up straight away with the old name picked, so typing replaces it and Done saves.
+    var name by remember { mutableStateOf(TextFieldValue(start, TextRange(0, start.length))) }
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    fun submit() { if (!busy && name.text.isNotBlank()) done(name.text.trim()) }
     Sheet({ if (!busy) dismiss() }) {
+        // Here, inside the dialog's own window, so the field is there to take focus; the pause lets that
+        // window come up first, or the keyboard doesn't show.
+        LaunchedEffect(Unit) {
+            delay(150)
+            runCatching { focus.requestFocus() }
+            keyboard?.show()
+        }
         Text(title, color = Palette.Starlight, size = 24, family = Type.Display, modifier = Modifier.padding(bottom = 14.dp))
-        Field(name, { if (!busy) name = it }, "A name")
+        Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Palette.Panel).border(1.dp, Palette.Hairline, RoundedCornerShape(14.dp))
+            .padding(horizontal = 14.dp, vertical = 13.dp)) {
+            if (name.text.isEmpty()) Text("A name", color = Palette.Faint, size = 16, maxLines = 1)
+            BasicTextField(name, { if (!busy) name = it }, singleLine = true, cursorBrush = SolidColor(Palette.Starlight),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submit() }),
+                textStyle = TextStyle(fontFamily = Type.Sans, fontSize = 16.sp, color = Palette.Starlight),
+                modifier = Modifier.fillMaxWidth().focusRequester(focus))
+        }
         if (error.isNotEmpty()) Text(error, color = Palette.Red, size = 14, modifier = Modifier.padding(top = 12.dp))
         Row(Modifier.fillMaxWidth().padding(top = 18.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
             Pill("Cancel", onClick = { if (!busy) dismiss() })
-            Pill(if (busy) "Saving…" else ok, true) { if (!busy && name.isNotBlank()) done(name.trim()) }
+            Pill(if (busy) "Saving…" else ok, true) { submit() }
         }
     }
 }

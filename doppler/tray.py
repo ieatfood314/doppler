@@ -17,6 +17,14 @@ def action_label(state: dict) -> str:
     return "Resume" if state.get("loaded") else "Play"
 
 
+def slot_label(slot: str, state: dict) -> str:
+    """"Playlist 1", with what's on the key when that says more than the number."""
+    name = (state.get("slots") or {}).get(slot)
+    if not name:
+        return f"Playlist {slot} (not set)"
+    return f"Playlist {slot}" if name == slot else f"Playlist {slot}: {name}"
+
+
 def track_text(state: dict) -> str:
     track = state.get("track")
     if not track:
@@ -39,6 +47,7 @@ class Tray:
         self.icon = None
         self.track_item = None
         self.play_item = None
+        self.slot_items = {}
         self.display_warning = False
         GLib.idle_add(self._start)
 
@@ -78,8 +87,10 @@ class Tray:
         self._item(menu, "Previous", lambda: self._do(self.player.step, -1))
         self._item(menu, "Next", lambda: self._do(self.player.step, 1))
         menu.append(Gtk.SeparatorMenuItem())
-        self._item(menu, "Playlist 1", lambda: self._do(self.player.slot, "1"))
-        self._item(menu, "Playlist 2", lambda: self._do(self.player.slot, "2"))
+        self.slot_items = {
+            "1": self._item(menu, "Playlist 1", lambda: self._do(self.player.slot, "1")),
+            "2": self._item(menu, "Playlist 2", lambda: self._do(self.player.slot, "2")),
+        }
         menu.append(Gtk.SeparatorMenuItem())
         self._item(menu, "Open Doppler", self._open)
         menu.show_all()
@@ -111,4 +122,6 @@ class Tray:
             self.track_item.set_label(track_text(state))
         if self.play_item:
             self.play_item.set_label(action_label(state))
+        for slot, item in self.slot_items.items():
+            item.set_label(slot_label(slot, state))
         return False

@@ -51,9 +51,9 @@ Install the APK from the [latest release](https://github.com/ieatfood314/doppler
 
 On the phone, tap a big numeral to play or pause it, and tap the name beside it (or long-press anywhere on it) to open that playlist: find or pick a track, see what's up next, sort it by title, artist, album or how often and how recently you've played each song, change its order, reshuffle, or put another playlist on the slot. Tap the song that's playing to open its playlist. **All music** opens the whole library, with search that finds artists and albums as well as songs, and **Artists** and **Albums** list them all, each with its own search. **Recent** shows the playlists and songs you played last.
 
-Every song has a **⋯** button: add it to a custom playlist, move it into a folder after asking, take it out of a custom playlist, go to its artist or album, or delete it from the library. **Play next** moves a song in the current run to just after the playing one. Moving into a folder moves the file on the hub; deleting moves it to the hub's trash (empty that to get the space back, or restore it from there). If the music folder is shared with Syncthing, the copies on your other devices change too. To do several at once, long-press songs to pick them.
+Every song has a **⋯** button: add it to a custom playlist, move it into a folder after asking, take it out of a custom playlist, go to its artist or album, or delete it from the library. **Play next** moves a song in the current run to just after the playing one. Moving into a folder moves the file on the hub; deleting moves it to the hub's trash (empty that to get the space back, or restore it from there). If the music folder is shared with Syncthing, the copies on your other devices change too. To do several at once, long-press songs to pick them, or use **Pick all** (with a search on, it picks what the search found). In search results, **Recent** and **Listening**, a long-press opens the song's menu. A key with nothing on it takes you to **All music** to choose one. Confirmations and errors ("Added to Rainy day", "Can't reach the hub, so that wasn't saved") show at the foot of whatever page you're on; tap one to dismiss it.
 
-In the window it's the same: click a numeral to play, its name to open the playlist, and **All music** or **Recent** at the bottom to open the side panel (the × in its corner or Esc closes it). Right-click a song, or use its **⋯**, for its song menu; the playing song has one too. Playlists can show **Up next**, and **Pick songs** or a press-and-hold selects several to add, remove or delete together. The search on the Artists or Albums tab looks through that list alone.
+In the window it's the same: click a numeral to play, its name to open the playlist, and **All music** or **Recent** at the bottom to open the side panel (the × in its corner or Esc closes it). Right-click a song, or use its **⋯**, for its song menu; the playing song has one too. Playlists can show **Up next**, and **Pick songs**, **Pick all** or a press-and-hold selects several to add, remove or delete together. Click the name of a playlist you made to rename it: Return or clicking elsewhere saves it, and Esc puts the old name back. The search on the Artists or Albums tab looks through that list alone.
 
 On a computer:
 
@@ -61,16 +61,18 @@ On a computer:
 doppler 1 | doppler 2      play that slot, or pause it if it's already playing
 doppler toggle             pause or resume whatever was last playing
 doppler next | prev        skip
+doppler seek TIME          jump to 1:30, or move by +10 or -10 seconds
 doppler play NAME          play any playlist, artist or album by name
+doppler key 1|2 NAME       put any playlist, artist or album on key 1 or 2
 doppler status             what's playing, where
 doppler listening [MONTH]  how much you listened each month (MONTH like 2026-11)
 doppler wrapped [YEAR]     your year in music
 doppler ui                 open the window
 ```
 
-Click Doppler's tray icon to play or pause, skip, start playlist 1 or 2, or open the window. Middle-click pauses or resumes. The icon stays after the window closes.
+Click Doppler's tray icon to play or pause, skip, start playlist 1 or 2 (the menu says what's on each), or open the window. Middle-click pauses or resumes. The icon stays after the window closes.
 
-In the window, `1` and `2` play, Space pauses, the arrow keys skip, Ctrl+F searches (inside a playlist when one is open), and Ctrl+Q or Esc closes it.
+In the window, `1` and `2` play, Space pauses, the arrow keys skip, Shift and an arrow key seeks 10 seconds, Ctrl+F searches (inside a playlist when one is open), Ctrl+A picks every song in the open playlist, and Ctrl+Q or Esc closes it. Hovering over the progress line shows the time a click would jump to. A key with nothing on it opens **All music** to choose one. The window's title says what's playing.
 
 A song counts as played once you've heard half of it, or four minutes of a long one. Plays from every device add up, and they're counted offline too.
 

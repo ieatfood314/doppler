@@ -55,8 +55,12 @@ class Mpv:
             os.unlink(self.socket_path)
         except OSError:
             pass
-        self.process = subprocess.Popen(arguments(self.socket_path, self.extra), stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.process = subprocess.Popen(arguments(self.socket_path, self.extra), stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except FileNotFoundError:
+            # Said plainly: the API would otherwise report this OSError as the hub being unreachable.
+            raise RuntimeError("Can't play here: mpv isn't installed") from None
         deadline = time.monotonic() + 5
         while True:
             try:

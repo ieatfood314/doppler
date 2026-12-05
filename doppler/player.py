@@ -4,6 +4,7 @@ the media keys (MPRIS), the tray icon and the window when it is open."""
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import queue
@@ -118,6 +119,7 @@ class Player:
         self.mpris = None
         self.tray = None
         self._outbox: dict[str, dict] = {}
+        self._outbox_pending: dict[str, dict] = {}  # includes in-flight reports, until the hub answers
         self._outbox_ready = threading.Condition()
         self._sender_started = False
         self._dir_cache: dict[str, tuple[float, set]] = {}
@@ -171,6 +173,20 @@ class Player:
             self.plays = saved.get("plays", {})
             self.hub_plays = saved.get("hub_plays", {})
             self.listened = saved.get("listened", {})
+            now = time.monotonic()
+            elapsed = max(0.0, time.time() - saved.get("outbox_saved_at", time.time()))
+            for playlist, item in saved.get("outbox", {}).items():
+                session = item["session"]
+                session["unsent"] = True
+                self.sessions[playlist] = session  # keep acknowledgement's identity check working
+                restored = {"session": session, "claim": bool(item["claim"]),
+                            "at": now - float(item["age"]) - elapsed}
+                self._outbox[playlist] = self._outbox_pending[playlist] = restored
+            # State written before outboxes were persisted still gets its unsent sessions delivered.
+            for playlist, session in self.sessions.items():
+                if session.get("unsent") and playlist not in self._outbox_pending:
+                    restored = {"session": session, "claim": False, "at": now}
+                    self._outbox[playlist] = self._outbox_pending[playlist] = restored
             last = saved.get("current")
             if last in self.sessions:
                 self.current = last
@@ -181,10 +197,16 @@ class Player:
 
     def _save(self):
         tmp = os.path.join(self.state_dir, "player.json.tmp")
+        now = time.monotonic()
+        with self._outbox_ready:
+            outbox = {playlist: {"session": item["session"], "claim": item["claim"],
+                                 "age": max(0.0, now - item["at"])}
+                      for playlist, item in self._outbox_pending.items()}
         with open(tmp, "w") as handle:
             json.dump({"sessions": self.sessions, "library": self.library, "library_rev": self.library_rev,
-                       "hub_state": self.hub_state, "current": self.current,
-                       "plays": self.plays, "hub_plays": self.hub_plays, "listened": self.listened}, handle)
+                       "hub_state": self.hub_state, "current": self.current, "outbox": outbox,
+                       "outbox_saved_at": time.time(), "plays": self.plays, "hub_plays": self.hub_plays,
+                       "listened": self.listened}, handle)
         os.replace(tmp, os.path.join(self.state_dir, "player.json"))
 
     def bump(self):
@@ -333,13 +355,15 @@ class Player:
         }
         self.sessions[self.current] = session
         with self._outbox_ready:
-            waiting = self._outbox.get(self.current)
+            waiting = self._outbox_pending.get(self.current)
             # A claim still waiting to go keeps the time it was made, so a newer press elsewhere still beats it.
             held = bool(waiting and waiting["claim"])
-            self._outbox[self.current] = {"session": session, "claim": claim or held,
-                                          "at": waiting["at"] if held and not claim else time.monotonic()}
+            item = {"session": session, "claim": claim or held,
+                    "at": waiting["at"] if held and not claim else time.monotonic()}
+            self._outbox[self.current] = self._outbox_pending[self.current] = item
+            # Save before the sender can take it: a restart must still see the claim and its original age.
+            self._save()
             self._outbox_ready.notify()
-        self._save()
         self.bump()
 
     def _sender(self):
@@ -347,6 +371,11 @@ class Player:
         while True:
             with self._outbox_ready:
                 while not self._outbox and not self._plays_out:
+                    # A listening-only backlog wakes a paused sender, or a playing one when its upload is due.
+                    # Otherwise leave it queued and asleep: waking on it before then would spin until the interval ends.
+                    if self._listened_out and (not self.playing
+                                               or time.monotonic() - self._listened_sent >= LISTENED_EVERY):
+                        break
                     self._outbox_ready.wait()
                 plays, self._plays_out = self._plays_out, {}
                 playlist, item = next(iter(self._outbox.items())) if self._outbox else (None, None)
@@ -375,7 +404,8 @@ class Player:
                     if hub is self.hub:
                         self.events.put(("hub-offline", hub))
             if playlist is None:
-                if plays and self._plays_out and hub is self.hub:  # couldn't send them: wait before trying again
+                # Couldn't send them: wait before trying again (including a listening-only backlog).
+                if (plays or listened) and (self._plays_out or self._listened_out) and hub is self.hub:
                     time.sleep(5)
                 continue
             session = item["session"]
@@ -391,12 +421,10 @@ class Player:
                     body["age"] = time.monotonic() - item["at"]
                     reply = hub.request("POST", "/api/session", body)
             except OSError:
-                # Keep it for the next report to carry, unless a newer one is already waiting.
+                # Retry only if this report is still pending: a newer report replaced it, or a takeover cancelled it.
                 with self._outbox_ready:
-                    newer = self._outbox.setdefault(playlist, item)
-                    if item["claim"] and not newer["claim"]:
-                        # a claim keeps the time of its press, or it would look newer than presses made elsewhere since
-                        newer["claim"], newer["at"] = True, item["at"]
+                    if self._outbox_pending.get(playlist) is item:
+                        self._outbox[playlist] = item
                 if hub is self.hub:
                     self.events.put(("hub-offline", hub))
                     time.sleep(5)
@@ -517,6 +545,7 @@ class Player:
         if self.hub.base:
             with self._outbox_ready:
                 self._listened_out.setdefault(month, {})[track] = list(self.listened[month][track])
+                self._outbox_ready.notify()
 
     def _prune_listened(self):
         """Keep this month and last; the hub has the rest (or anything still waiting goes first)."""
@@ -599,19 +628,32 @@ class Player:
             self.sessions[self.current]["unsent"] = False
         with self._outbox_ready:
             self._outbox.pop(self.current, None)
+            self._outbox_pending.pop(self.current, None)
+        self._save()
         self.message = f"Playing on {device} now"
         self.bump()
+
+    def _acknowledge(self, playlist: str, session: dict):
+        """Forget only the report the hub answered; a newer one for this playlist still needs sending."""
+        with self._outbox_ready:
+            item = self._outbox_pending.get(playlist)
+            if not item or item["session"] is not session:
+                return
+            del self._outbox_pending[playlist]
+        self._save()
 
     def _on_reported(self, playlist: str, session: dict, reply: dict):
         self.hub_online = True
         if reply.get("ok"):
             if self.sessions.get(playlist) is session:
                 session["unsent"] = False
+            self._acknowledge(playlist, session)
             return
         if reply.get("superseded") and playlist == self.current and self.playing:
             self._yield_to((reply.get("active") or {}).get("device", "another device"))
         elif self.sessions.get(playlist) is session:
             session["unsent"] = False
+            self._acknowledge(playlist, session)
 
     # --- playing
 
@@ -1116,23 +1158,53 @@ class Api(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    @staticmethod
+    def _loopback(name):
+        try:
+            return name == "localhost" or ipaddress.ip_address(name).is_loopback
+        except (TypeError, ValueError):
+            return False
+
+    def _valid_host(self):
+        try:
+            url = urlparse("//" + self.headers.get("Host", ""))
+            url.port  # reject a non-numeric port too
+            clean = not (url.path or url.query or url.fragment or url.username or url.password)
+            return clean and self._loopback(url.hostname)
+        except ValueError:
+            return False
+
+    def _reject(self, status: int, error: str):
+        self.close_connection = True  # don't parse an unread rejected body as another request
+        self._json({"error": error}, status)
+
     def _json(self, data, status: int = 200):
         body = json.dumps(data, separators=(",", ":")).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
-    def _body(self) -> dict:
+    def _body(self) -> dict | None:
         length = int(self.headers.get("Content-Length") or 0)
+        if not length:
+            return {}
         try:
-            data = json.loads(self.rfile.read(length)) if length else {}
+            data = json.loads(self.rfile.read(length))
         except ValueError:
-            data = {}
-        return data if isinstance(data, dict) else {}
+            self._json({"error": "invalid JSON body"}, 400)
+            return None
+        if not isinstance(data, dict):
+            self._json({"error": "a JSON object is required"}, 400)
+            return None
+        return data
 
     def do_GET(self):
+        if not self._valid_host():
+            return self._reject(403, "a loopback Host is required")
         url = urlparse(self.path)
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         player = self.player
@@ -1164,8 +1236,24 @@ class Api(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, 404)
 
     def do_POST(self):
+        if not self._valid_host():
+            return self._reject(403, "a loopback Host is required")
+        origin = self.headers.get("Origin")
+        if origin:
+            try:
+                origin_url = urlparse(origin)
+                origin_url.port
+                local = origin_url.scheme in ("http", "https") and self._loopback(origin_url.hostname)
+            except ValueError:
+                local = False
+            if not local:
+                return self._reject(403, "cross-origin writes are not allowed")
+        if self.headers.get_content_type() != "application/json":
+            return self._reject(415, "Content-Type must be application/json")
         path = urlparse(self.path).path
         body = self._body()
+        if body is None:
+            return
         player = self.player
         simple = {"/pause": player.pause, "/resume": player.resume, "/toggle": player.toggle}
         try:

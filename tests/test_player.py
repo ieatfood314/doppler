@@ -1,9 +1,12 @@
+import http.client
+import json
 import os
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
-from doppler.player import Player, load_config
+from doppler.player import Api, Player, ThreadingHTTPServer, load_config
 
 
 class Counting(unittest.TestCase):
@@ -170,6 +173,246 @@ class Connect(unittest.TestCase):
         targets = [call.kwargs["target"] for call in thread.call_args_list]
         self.assertEqual(targets.count(p._sender), 1)
         self.assertEqual(targets.count(p._watcher), 2)
+
+
+class Outbox(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        config = {"hub": "http://hub.invalid", "device": "desk", "root": "", "eq": {}, "port": 0}
+        self.player = Player(config, self.dir.name + "/state", self.dir.name + "/run")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_unsent_reports_keep_their_order_and_claim_age_across_a_restart(self):
+        p = self.player
+        with mock.patch("doppler.player.time.monotonic", return_value=100.0), \
+                mock.patch("doppler.player.time.time", return_value=1000.0):
+            p.current, p.order, p.index, p.playing = "f:1", ["1/a.flac"], 0, True
+            p._report(claim=True)
+        with mock.patch("doppler.player.time.monotonic", return_value=110.0), \
+                mock.patch("doppler.player.time.time", return_value=1010.0):
+            p.current, p.order = "f:2", ["2/a.flac"]
+            p._report()
+
+        with mock.patch("doppler.player.time.monotonic", return_value=130.0), \
+                mock.patch("doppler.player.time.time", return_value=1030.0):
+            again = Player(p.config, self.dir.name + "/state", self.dir.name + "/run")
+            self.assertEqual(list(again._outbox), ["f:1", "f:2"])
+            first, second = again._outbox.values()
+            self.assertTrue(first["claim"])
+            self.assertFalse(second["claim"])
+            self.assertAlmostEqual(130.0 - first["at"], 30.0)
+            self.assertAlmostEqual(130.0 - second["at"], 20.0)
+            self.assertIs(first["session"], again.sessions["f:1"])
+            self.assertIs(second["session"], again.sessions["f:2"])
+            del again._outbox["f:1"]  # the sender takes it before reporting the hub's acknowledgement
+            again._on_reported("f:1", first["session"], {"ok": True})
+            delivered = Player(p.config, self.dir.name + "/state", self.dir.name + "/run")
+            self.assertEqual(list(delivered._outbox), ["f:2"])
+            self.assertFalse(delivered.sessions["f:1"]["unsent"])
+
+    def test_a_dequeued_report_stays_durable_until_its_acknowledgement(self):
+        p = self.player
+        with mock.patch("doppler.player.time.monotonic", return_value=100.0), \
+                mock.patch("doppler.player.time.time", return_value=1000.0):
+            p.current, p.order, p.index, p.playing = "f:1", ["1/a.flac"], 0, True
+            p._report(claim=True)
+            item = p._outbox.pop("f:1")  # the sender has taken it, but the hub has not answered
+        with mock.patch("doppler.player.time.monotonic", return_value=110.0), \
+                mock.patch("doppler.player.time.time", return_value=1010.0):
+            p._save()  # an unrelated library or play-count save while the request is in flight
+
+        with mock.patch("doppler.player.time.monotonic", return_value=130.0), \
+                mock.patch("doppler.player.time.time", return_value=1030.0):
+            again = Player(p.config, self.dir.name + "/state", self.dir.name + "/run")
+            self.assertEqual(list(again._outbox), ["f:1"])
+            restored = again._outbox["f:1"]
+            self.assertTrue(restored["claim"])
+            self.assertAlmostEqual(130.0 - restored["at"], 30.0)
+            self.assertIs(restored["session"], again.sessions["f:1"])
+
+        with mock.patch("doppler.player.time.monotonic", return_value=140.0), \
+                mock.patch("doppler.player.time.time", return_value=1040.0):
+            again._report()  # a newer position is queued while the restored request is still unanswered
+            again._on_reported("f:1", restored["session"], {"ok": True})
+            self.assertEqual(list(again._outbox), ["f:1"])
+            newer = again._outbox["f:1"]
+            self.assertIsNot(newer["session"], restored["session"])
+            self.assertTrue(newer["claim"])
+            self.assertAlmostEqual(140.0 - newer["at"], 40.0)
+
+            again._outbox.pop("f:1")
+            again._on_reported("f:1", newer["session"], {"ok": True})
+            delivered = Player(p.config, self.dir.name + "/state", self.dir.name + "/run")
+            self.assertEqual(delivered._outbox, {})
+
+    def test_a_cancelled_in_flight_report_is_not_resurrected_by_a_failure(self):
+        p = self.player
+        p.current, p.order, p.index, p.playing = "f:1", ["1/a.flac"], 0, True
+        p.mpv.set = mock.Mock()
+        p._report(claim=True)
+        entered, release = threading.Event(), threading.Event()
+
+        def request(method, path, body):
+            entered.set()
+            release.wait(2)
+            raise OSError("the hub went away")
+
+        p.hub.request = mock.Mock(side_effect=request)
+        threading.Thread(target=p._sender, daemon=True).start()
+        self.assertTrue(entered.wait(1), "the sender did not dequeue the report")
+        try:
+            p._yield_to("phone")
+        finally:
+            release.set()
+        kind, _ = p.events.get(timeout=1)  # wait until the sender has handled the OSError
+        self.assertEqual(kind, "hub-offline")
+        self.assertEqual(p._outbox, {})
+        self.assertEqual(p._outbox_pending, {})
+        p._save()  # crash after the failed request, before any acknowledgement
+        again = Player(p.config, self.dir.name + "/state", self.dir.name + "/run")
+        self.assertEqual(again._outbox, {})
+        self.assertEqual(again._outbox_pending, {})
+        self.assertFalse(again.sessions["f:1"]["unsent"])
+
+    def test_a_failed_pending_report_requeues_the_same_durable_item(self):
+        p = self.player
+        p.current, p.order, p.index, p.playing = "f:1", ["1/a.flac"], 0, True
+        p._report(claim=True)
+        item = p._outbox_pending["f:1"]
+        entered, release = threading.Event(), threading.Event()
+
+        def request(method, path, body):
+            entered.set()
+            release.wait(2)
+            raise OSError("the hub went away")
+
+        p.hub.request = mock.Mock(side_effect=request)
+        threading.Thread(target=p._sender, daemon=True).start()
+        self.assertTrue(entered.wait(1))
+        release.set()
+        kind, _ = p.events.get(timeout=1)
+        self.assertEqual(kind, "hub-offline")
+        self.assertIs(p._outbox["f:1"], item)
+        self.assertIs(p._outbox_pending["f:1"], item)
+        p._save()
+        again = Player(p.config, self.dir.name + "/state", self.dir.name + "/run")
+        self.assertTrue(again._outbox["f:1"]["claim"])
+        self.assertEqual(again._outbox["f:1"]["session"]["playlist"], "f:1")
+
+    def test_a_listening_only_backlog_wakes_the_sender(self):
+        p = self.player
+        p.playing = False
+        sent = threading.Event()
+
+        def request(method, path, body):
+            sent.set()
+            return {"plays": {}}
+
+        p.hub.request = mock.Mock(side_effect=request)
+        threading.Thread(target=p._sender, daemon=True).start()
+        p._credit("1/a.flac", seconds=5.0)
+        self.assertTrue(sent.wait(1), "listening time alone did not wake the sender")
+        body = p.hub.request.call_args.args[2]
+        self.assertEqual(body["plays"], {})
+        self.assertEqual(body["listened"], p.listened)
+
+    def test_an_early_listening_backlog_goes_back_to_sleep(self):
+        p = self.player
+        p.playing = True
+        p._listened_sent = 100.0
+        p.hub.request = mock.Mock()
+        waiting = threading.Event()
+        original_wait = p._outbox_ready.wait
+
+        def wait(timeout=None):
+            waiting.set()
+            return original_wait(timeout)
+
+        p._outbox_ready.wait = wait
+        with mock.patch("doppler.player.time.monotonic", return_value=100.0):
+            threading.Thread(target=p._sender, daemon=True).start()
+            self.assertTrue(waiting.wait(1))
+            waiting.clear()
+            p._credit("1/a.flac", seconds=5.0)
+            self.assertTrue(waiting.wait(1), "the sender spun instead of waiting for the listening interval")
+        p.hub.request.assert_not_called()
+
+
+class LocalApi(unittest.TestCase):
+    def setUp(self):
+        self.player = mock.Mock()
+        self.player.call.side_effect = lambda function, *args: function(*args)
+        self.player.step.return_value = {"ok": True}
+        self.player.hub.request.return_value = {"ok": True}
+        handler = type("TestApi", (Api,), {"player": self.player})
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+    def post(self, path, body, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=2)
+        payload = body if isinstance(body, bytes) else json.dumps(body)
+        connection.request("POST", path, payload, headers or {})
+        response = connection.getresponse()
+        data = json.loads(response.read())
+        connection.close()
+        return response.status, data
+
+    def test_a_cross_origin_form_cannot_forward_a_destructive_hub_write(self):
+        body = {"method": "DELETE", "path": "/api/playlists/c:secret", "body": {}}
+        status, _ = self.post("/hub", body, {"Origin": "https://evil.example", "Content-Type": "text/plain"})
+        self.assertEqual(status, 403)
+        self.player.hub.request.assert_not_called()
+
+    def test_posts_require_json(self):
+        status, _ = self.post("/next", {}, {"Content-Type": "text/plain"})
+        self.assertEqual(status, 415)
+        self.player.step.assert_not_called()
+
+    def test_malformed_json_is_a_bad_request(self):
+        status, _ = self.post("/next", b'{"', {"Content-Type": "application/json"})
+        self.assertEqual(status, 400)
+        self.player.step.assert_not_called()
+
+    def test_non_object_json_is_a_bad_request(self):
+        for body in ([], "next", None, 1):
+            with self.subTest(body=body):
+                status, _ = self.post("/next", body, {"Content-Type": "application/json"})
+                self.assertEqual(status, 400)
+                self.player.step.assert_not_called()
+
+    def test_a_rebound_host_cannot_write(self):
+        status, _ = self.post("/next", {}, {"Host": "evil.example", "Content-Type": "application/json"})
+        self.assertEqual(status, 403)
+        self.player.step.assert_not_called()
+
+    def test_a_native_json_hub_write_still_works(self):
+        body = {"method": "PUT", "path": "/api/slots", "body": {"1": "f:1"}}
+        status, reply = self.post("/hub", body, {"Content-Type": "application/json; charset=utf-8"})
+        self.assertEqual((status, reply), (200, {"ok": True}))
+        self.player.hub.request.assert_called_once_with("PUT", "/api/slots", {"1": "f:1"})
+
+    def test_the_cli_still_uses_the_local_api(self):
+        from doppler import cli
+        with mock.patch("doppler.cli._port", return_value=self.server.server_port):
+            self.assertEqual(cli._ask("/next", {}), {"ok": True})
+        self.player.step.assert_called_once_with(1)
+
+    def test_a_qml_style_get_with_a_loopback_hostname_still_works(self):
+        self.player.view.return_value = {"ok": True}
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=2)
+        connection.request("GET", "/state", headers={"Host": f"localhost:{self.server.server_port}"})
+        response = connection.getresponse()
+        self.assertEqual((response.status, json.loads(response.read())), (200, {"ok": True}))
+        connection.close()
 
 
 class PlayNext(unittest.TestCase):

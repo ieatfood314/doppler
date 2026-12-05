@@ -39,7 +39,8 @@ def _port() -> int:
 def _ask(path: str, body=None, timeout: float = 12.0):
     url = f"http://127.0.0.1:{_port()}{path}"
     data = json.dumps(body).encode() if body is not None else None
-    request = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET")
+    request = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET",
+                                    headers={"Content-Type": "application/json"} if data is not None else {})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read())
 

@@ -1,6 +1,7 @@
 import unittest
+from unittest import mock
 
-from doppler.cli import described, find_playlist, seek_target
+from doppler.cli import _ask, described, find_playlist, seek_target
 
 
 def pl(id, kind, name, path="", by=""):
@@ -15,6 +16,17 @@ LISTS = [
     pl("a:Bill Evans", "artist", "Bill Evans"),
     pl("b:Everybody Digs", "album", "Everybody Digs", by="Bill Evans"),
 ]
+
+
+class Ask(unittest.TestCase):
+    @mock.patch("doppler.cli._port", return_value=4636)
+    @mock.patch("doppler.cli.urllib.request.urlopen")
+    def test_posts_are_json(self, urlopen, port):
+        urlopen.return_value.__enter__.return_value.read.return_value = b'{"ok":true}'
+        self.assertEqual(_ask("/next", {}), {"ok": True})
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.get_header("Content-type"), "application/json")
+        self.assertEqual(request.get_method(), "POST")
 
 
 class SeekTarget(unittest.TestCase):

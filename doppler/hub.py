@@ -11,6 +11,7 @@ import mimetypes
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -233,6 +234,13 @@ class Hub:
             s = self.state["sessions"].get(playlist)
             active = self.state["active"]
             other_active = bool(active and active["device"] != device)
+            # Reports can be retried or arrive out of order. A replay at the same instant is idempotent;
+            # an older one from this device must not undo a newer pause, position, or press of play.
+            if s and s["device"] == device and at < s["updated"]:
+                return {"ok": False, "stale": True, "superseded": playing and other_active, "active": active}
+            if (active and active["device"] == device and active["playlist"] != playlist
+                    and (claim or playing) and at < active["since"]):
+                return {"ok": False, "stale": True, "superseded": False, "active": active}
             if claim:
                 if s and s["device"] != device:
                     # Someone has moved this playlist on since the claim was made. A device that is still
@@ -386,64 +394,75 @@ class Hub:
             return {"ok": False, "error": "tracks are required"}
         if not folder or core.folder_id(folder) not in core.folders(self.library.ids()):
             return {"ok": False, "error": "no such folder"}
-        moved, failed = {}, 0
-        known = set(self.library.ids())
-        for old in dict.fromkeys(str(t) for t in tracks):
-            source = self.library.path(old) if old in known else None
-            new = folder + "/" + os.path.basename(old)
-            dest = os.path.realpath(os.path.join(self.library.root, new))
-            if not source or not dest.startswith(os.path.realpath(self.library.root) + os.sep):
-                failed += 1
-                continue
-            if old == new:
-                continue
-            try:
-                self._move_file(source, dest)
-                moved[old] = new
-            except OSError:
-                failed += 1
-        if moved:
-            self.library.scan(force=True)
-            with self.changed:
-                renamed = self.state["renamed"]
-                for old, new in moved.items():
+        # No scan can publish a partial move. The forced scan below reenters this lock, and aliases
+        # are updated before releasing it so a scan's library_changed() always sees consistent state.
+        with self.library.scan_lock:
+            moved, failed = {}, 0
+            known = set(self.library.ids())
+            self.library.invalidate_scan()
+            for old in dict.fromkeys(str(t) for t in tracks):
+                source = self.library.path(old) if old in known else None
+                new = folder + "/" + os.path.basename(old)
+                dest = os.path.realpath(os.path.join(self.library.root, new))
+                if not source or not dest.startswith(os.path.realpath(self.library.root) + os.sep):
+                    failed += 1
+                    continue
+                if old == new:
+                    continue
+                try:
+                    self._move_file(source, dest)
+                    moved[old] = new
+                except OSError:
+                    failed += 1
+            if moved:
+                self.library.invalidate_scan()
+                self.library.scan(force=True)
+                with self.changed:
+                    renamed = self.state["renamed"]
+                    for old, new in moved.items():
+                        for earlier, current in list(renamed.items()):
+                            if current == old:
+                                renamed[earlier] = new
+                        renamed[old] = new
                     for earlier, current in list(renamed.items()):
-                        if current == old:
-                            renamed[earlier] = new
-                    renamed[old] = new
-                for earlier, current in list(renamed.items()):
-                    if earlier == current:
-                        del renamed[earlier]
-                for entry in self.state["playlists"].values():
-                    entry["tracks"] = list(dict.fromkeys(moved.get(t, t) for t in entry["tracks"]))
-                for session in self.state["sessions"].values():
-                    session["order"] = [moved.get(t, t) for t in session["order"]]
-                    session["orderHash"] = core.order_hash(session["order"])
-                plays_changed = False
-                for plays in self.state["plays"].values():
-                    for old, new in moved.items():
-                        value = plays.pop(old, None)
-                        if value is not None:
-                            core.merge_plays(plays, {new: value})
-                            plays_changed = True
-                if plays_changed:
-                    self.state["playsRev"] += 1
-                listening_changed = False
-                for listened in self.listening.values():
-                    for old, new in moved.items():
-                        for month, heard in listened.items():
-                            value = heard.pop(old, None)
+                        if earlier == current:
+                            del renamed[earlier]
+                    known = set(self._track_ids())
+                    if all(new in known for new in moved.values()):
+                        # The post-move scan can reveal a new song reusing an alias's old path.
+                        for old in list(renamed):
+                            if old in known:
+                                del renamed[old]
+                    for entry in self.state["playlists"].values():
+                        entry["tracks"] = list(dict.fromkeys(moved.get(t, t) for t in entry["tracks"]))
+                    for session in self.state["sessions"].values():
+                        session["order"] = [moved.get(t, t) for t in session["order"]]
+                        session["orderHash"] = core.order_hash(session["order"])
+                    plays_changed = False
+                    for plays in self.state["plays"].values():
+                        for old, new in moved.items():
+                            value = plays.pop(old, None)
                             if value is not None:
-                                core.merge_listening(listened, {month: {new: value}})
-                                listening_changed = True
-                self._bump()
-                self._save()
-                if listening_changed:
-                    self._save_listening(now=True)
-        out = {"ok": not failed, "moved": moved}
-        if failed:
-            out["error"] = f"couldn't move {failed} of them; a file with the same name may already be there"
-        return out
+                                core.merge_plays(plays, {new: value})
+                                plays_changed = True
+                    if plays_changed:
+                        self.state["playsRev"] += 1
+                    listening_changed = False
+                    for listened in self.listening.values():
+                        for old, new in moved.items():
+                            for month, heard in listened.items():
+                                value = heard.pop(old, None)
+                                if value is not None:
+                                    core.merge_listening(listened, {month: {new: value}})
+                                    listening_changed = True
+                    self._bump()
+                    self._save()
+                    if listening_changed:
+                        self._save_listening(now=True)
+            out = {"ok": not failed, "moved": moved}
+            if failed:
+                out["error"] = f"couldn't move {failed} of them; a file with the same name may already be there"
+            return out
 
     def delete_tracks(self, body: dict) -> dict:
         """Takes songs out of the library for good: the files go to the hub's trash (so a slip can be
@@ -526,7 +545,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -541,15 +559,48 @@ class Handler(BaseHTTPRequestHandler):
             status = 400 if isinstance(data, dict) and data.get("error") else 200
         self._send(status, json.dumps(data, separators=(",", ":")).encode(), "application/json", extra)
 
-    def _body(self) -> dict:
+    def _allow_write(self) -> bool:
+        """Native clients send no Origin. A browser may write only to the origin it came from."""
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        try:
+            source = urlparse(origin)
+            destination = urlparse("//" + self.headers.get("Host", ""))
+            default_port = 443 if source.scheme == "https" else 80
+            source_port = source.port or default_port
+            # A TLS proxy can preserve a portless Host; its default must follow the browser's scheme.
+            destination_port = destination.port or default_port
+            same = (source.scheme in ("http", "https") and source.hostname and destination.hostname
+                    and source.hostname.casefold() == destination.hostname.casefold()
+                    and source_port == destination_port
+                    and source.path in ("", "/") and not source.query and not source.fragment)
+        except ValueError:
+            same = False
+        if same:
+            return True
+        # The unread request body must not be mistaken for another request on this connection.
+        self.close_connection = True
+        self._json({"error": "cross-origin writes are not allowed"}, 403, {"Connection": "close"})
+        return False
+
+    def _body(self) -> dict | None:
         length = int(self.headers.get("Content-Length") or 0)
         if not length:
             return {}
+        if self.headers.get_content_type() != "application/json":
+            self.rfile.read(length)
+            self._json({"error": "a JSON body is required"}, 415)
+            return None
         try:
             data = json.loads(self.rfile.read(length))
         except ValueError:
-            return {}
-        return data if isinstance(data, dict) else {}
+            self._json({"error": "invalid JSON body"}, 400)
+            return None
+        if not isinstance(data, dict):
+            self._json({"error": "a JSON object is required"}, 400)
+            return None
+        return data
 
     def _file(self, path: str, kind: str):
         size = os.path.getsize(path)
@@ -576,7 +627,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", kind)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(end - start + 1))
-        self.send_header("Access-Control-Allow-Origin", "*")
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
@@ -598,10 +648,8 @@ class Handler(BaseHTTPRequestHandler):
     # --- routes
 
     def do_OPTIONS(self):
+        # No CORS permission: in particular, a browser cannot preflight a destructive API call.
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -667,8 +715,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, 404)
 
     def do_POST(self):
+        if not self._allow_write():
+            return
         path = unquote(urlparse(self.path).path)
         body = self._body()
+        if body is None:
+            return
         if path == "/api/session":
             return self._json(self.hub.report(body), 200)
         if path == "/api/playlists":
@@ -686,8 +738,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, 404)
 
     def do_PUT(self):
+        if not self._allow_write():
+            return
         path = unquote(urlparse(self.path).path)
         body = self._body()
+        if body is None:
+            return
         if path.startswith("/api/playlists/"):
             return self._json(self.hub.put_playlist(path[15:], body))
         if path == "/api/slots":
@@ -697,6 +753,10 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, 404)
 
     def do_DELETE(self):
+        if not self._allow_write():
+            return
+        if self._body() is None:
+            return
         path = unquote(urlparse(self.path).path)
         if path.startswith("/api/playlists/"):
             return self._json(self.hub.delete_playlist(path[15:]))
@@ -733,10 +793,17 @@ def serve(root: str, host: str, port: int, data_dir: str, cache_dir: str):
                 pass
 
     threading.Thread(target=keep_fresh, daemon=True).start()
+
+    def stopped(signum, frame):
+        raise KeyboardInterrupt
+
+    previous_sigterm = signal.signal(signal.SIGTERM, stopped)
     print(f"doppler hub: {root} on http://{host}:{port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
+        server.server_close()
         hub.flush()

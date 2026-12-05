@@ -169,10 +169,11 @@ class Library:
         self.cache_dir = cache_dir
         self.min_interval = min_interval
         self.lock = threading.Lock()
-        self.scan_lock = threading.Lock()
+        self.scan_lock = threading.RLock()
         self.tracks: dict[str, dict] = {}
         self.rev = ""
         self.last_scan = 0.0
+        self._generation = 0
         self._cache_path = os.path.join(cache_dir, "tags.json")
         os.makedirs(os.path.join(cache_dir, "art"), exist_ok=True)
         try:
@@ -198,17 +199,19 @@ class Library:
         import time
         if not force and time.time() - self.last_scan < self.min_interval:
             return False
-        if not self.scan_lock.acquire(blocking=False):
+        # A forced scan follows a file change and waits its turn, so its caller can rely on the result.
+        if not self.scan_lock.acquire(blocking=force):
             return False
         try:
             self.last_scan = time.time()
             if not os.path.isdir(self.root):
                 return False
-            found = walk(self.root)
-            if not found and self.tracks:
-                return False
             with self.lock:
                 old = self.tracks
+                generation = self._generation
+            found = walk(self.root)
+            if not found and old:
+                return False
             new = {}
             for track_id, (mtime, size) in found.items():
                 entry = old.get(track_id)
@@ -221,6 +224,9 @@ class Library:
             if new == old:
                 return False
             with self.lock:
+                # A move started while this scan was walking: its snapshot predates the move.
+                if generation != self._generation:
+                    return False
                 self.tracks = new
                 self._set_rev()
             tmp = self._cache_path + ".tmp"
@@ -230,6 +236,11 @@ class Library:
             return True
         finally:
             self.scan_lock.release()
+
+    def invalidate_scan(self):
+        """Files are about to move, so a scan already walking must not publish its old snapshot."""
+        with self.lock:
+            self._generation += 1
 
     def forget(self, track_ids):
         """Drops tracks whose files are gone, without waiting for the next scan. It waits for a scan

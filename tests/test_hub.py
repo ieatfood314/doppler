@@ -1,9 +1,16 @@
+import http.client
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 
-from doppler.hub import Hub
+from doppler.hub import Hub, make_server
 
 
 class Clock:
@@ -95,6 +102,44 @@ class Sessions(unittest.TestCase):
         self.assertTrue(late["stale"])
         self.assertTrue(late["superseded"])
         self.assertEqual(self.hub.session("f:1")["session"]["index"], 1)
+
+    def test_a_delayed_report_from_the_same_device_cannot_roll_back_or_pause_it(self):
+        from doppler.core import order_hash
+        report(self.hub, "desk", claim=True, order=self.order)
+        self.clock.now += 60
+        report(self.hub, "desk", index=2, position=50.0, orderHash=order_hash(self.order))
+        self.clock.now += 10
+        late = report(self.hub, "desk", index=1, position=20.0, playing=False, age=30,
+                      orderHash=order_hash(self.order))
+        self.assertFalse(late["ok"])
+        self.assertTrue(late["stale"])
+        session = self.hub.session("f:1")["session"]
+        self.assertEqual((session["index"], session["position"], session["playing"]), (2, 50.0, True))
+
+    def test_a_delayed_report_cannot_reactivate_an_older_playlist(self):
+        from doppler.core import order_hash
+        report(self.hub, "phone", claim=True, order=self.order)
+        self.clock.now += 60
+        report(self.hub, "phone", "f:2", claim=True, order=["2/x.mp3"])
+        self.clock.now += 10
+        late = report(self.hub, "phone", index=1, position=20.0, age=60,
+                      orderHash=order_hash(self.order))
+        self.assertFalse(late["ok"])
+        self.assertTrue(late["stale"])
+        self.assertFalse(late["superseded"], "a delayed report must not make the device yield to itself")
+        state = self.hub.public()
+        self.assertEqual(state["active"]["playlist"], "f:2")
+        self.assertFalse(state["sessions"]["f:1"]["playing"])
+        self.assertTrue(state["sessions"]["f:2"]["playing"])
+
+    def test_a_newer_offline_claim_and_its_exact_replay_are_accepted(self):
+        report(self.hub, "desk", claim=True, order=self.order)
+        self.clock.now += 3600
+        claim = dict(claim=True, order=self.order, index=2, position=7.0, playing=False, age=600)
+        self.assertTrue(report(self.hub, "desk", **claim)["ok"])
+        self.assertTrue(report(self.hub, "desk", **claim)["ok"], "an idempotent replay is not stale")
+        session = self.hub.session("f:1")["session"]
+        self.assertEqual((session["index"], session["position"], session["updated"]), (2, 7.0, 4000.0))
 
     def test_a_press_of_play_beats_the_other_devices_heartbeat_that_got_there_first(self):
         from doppler.core import order_hash
@@ -257,6 +302,231 @@ class MoveTracks(unittest.TestCase):
         self.hub.library_changed()
         self.assertEqual(self.hub.public()["renamed"], {})
 
+    def test_the_move_scan_retires_an_alias_when_its_old_path_is_reused(self):
+        from unittest import mock
+        import doppler.library
+        real_walk = doppler.library.walk
+        def reuse_old_path(root):
+            with open(os.path.join(self.music, "2/x.mp3"), "wb") as handle:
+                handle.write(b"a different song now has this path")
+            return real_walk(root)
+        with mock.patch("doppler.library.walk", side_effect=reuse_old_path):
+            reply = self.hub.move_tracks({"folder": "1", "tracks": ["2/x.mp3"]})
+        self.assertTrue(reply["ok"])
+        self.assertEqual(set(self.library.ids()), {"1/a.mp3", "1/x.mp3", "2/x.mp3"})
+        self.assertEqual(self.hub.public()["renamed"], {})
+
+    def test_a_background_scan_cannot_publish_before_a_move_or_erase_its_alias(self):
+        from unittest import mock
+        import doppler.library
+        with open(os.path.join(self.music, "2/later.mp3"), "wb") as handle:
+            handle.write(b"make the background scan different")
+        entered, release = threading.Event(), threading.Event()
+        file_moved, move_done = threading.Event(), threading.Event()
+        real_walk = doppler.library.walk
+        real_move = self.hub._move_file
+        real_lock = self.library.scan_lock
+        class ReleaseScanForMove:
+            def acquire(self, blocking=True):
+                return real_lock.acquire(blocking=blocking)
+            def release(self):
+                real_lock.release()
+            def __enter__(self):
+                if threading.current_thread() is move:
+                    release.set()
+                real_lock.acquire()
+                return self
+            def __exit__(self, *args):
+                real_lock.release()
+        def snapshot_before_move(root):
+            found = real_walk(root)
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return found
+        def moved(source, dest):
+            real_move(source, dest)
+            file_moved.set()
+        def background_scan():
+            if self.library.scan(force=True):
+                self.assertTrue(move_done.wait(5))
+                self.hub.library_changed()
+        def move_track():
+            try:
+                self.hub.move_tracks({"folder": "1", "tracks": ["2/x.mp3"]})
+            finally:
+                move_done.set()
+        move = threading.Thread(target=move_track)
+        with mock.patch("doppler.library.walk", side_effect=snapshot_before_move), \
+                mock.patch.object(self.hub, "_move_file", side_effect=moved), \
+                mock.patch.object(self.library, "scan_lock", ReleaseScanForMove()):
+            background = threading.Thread(target=background_scan)
+            background.start()
+            self.assertTrue(entered.wait(2))
+            move.start()
+            self.assertTrue(file_moved.wait(2))
+            release.set()
+            background.join(5)
+            move.join(5)
+        self.assertFalse(background.is_alive())
+        self.assertFalse(move.is_alive())
+        self.assertTrue(move_done.is_set())
+        self.assertEqual(set(self.library.ids()), {"1/a.mp3", "1/x.mp3", "2/later.mp3"})
+        self.assertEqual(self.hub.public()["renamed"], {"2/x.mp3": "1/x.mp3"})
+
+    def test_a_scan_starting_during_the_file_moves_cannot_publish_its_snapshot(self):
+        from unittest import mock
+        import doppler.library
+        with open(os.path.join(self.music, "2/later.mp3"), "wb") as handle:
+            handle.write(b"make the intermediate scan different")
+        move_entered, finish_move = threading.Event(), threading.Event()
+        background_attempt, scan_walked = threading.Event(), threading.Event()
+        release_scan, move_scan_started = threading.Event(), threading.Event()
+        move_holds_lock = threading.Event()
+        real_walk = doppler.library.walk
+        real_move = self.hub._move_file
+        real_scan = self.library.scan
+        real_lock = self.library.scan_lock
+        published = []
+        class ObservedLock:
+            def acquire(self, blocking=True):
+                return real_lock.acquire(blocking=blocking)
+            def release(self):
+                real_lock.release()
+            def __enter__(self):
+                real_lock.acquire()
+                if threading.current_thread() is move:
+                    move_holds_lock.set()
+                return self
+            def __exit__(self, *args):
+                real_lock.release()
+        def moving(source, dest):
+            move_entered.set()
+            if not finish_move.wait(5):
+                raise RuntimeError("timed out waiting to finish the move")
+            real_move(source, dest)
+        def walk_during_move(root):
+            found = real_walk(root)
+            scan_walked.set()
+            if not release_scan.wait(5):
+                raise RuntimeError("timed out waiting to finish the scan")
+            return found
+        def scanning(force=False):
+            if threading.current_thread() is background:
+                background_attempt.set()
+            if threading.current_thread() is move:
+                move_scan_started.set()
+            return real_scan(force=force)
+        def background_scan():
+            if self.library.scan(force=True):
+                published.append(set(self.library.ids()))
+        def move_track():
+            self.hub.move_tracks({"folder": "1", "tracks": ["2/x.mp3"]})
+        move = threading.Thread(target=move_track)
+        background = threading.Thread(target=background_scan)
+        with mock.patch("doppler.library.walk", side_effect=walk_during_move), \
+                mock.patch.object(self.hub, "_move_file", side_effect=moving), \
+                mock.patch.object(self.library, "scan", side_effect=scanning), \
+                mock.patch.object(self.library, "scan_lock", ObservedLock()):
+            move.start()
+            self.assertTrue(move_entered.wait(2), "the first invalidation precedes this point")
+            background.start()
+            self.assertTrue(background_attempt.wait(2))
+            if move_holds_lock.is_set():
+                finish_move.set()
+                release_scan.set()
+            else:
+                self.assertTrue(scan_walked.wait(2), "the scan started while the file move was blocked")
+                finish_move.set()
+                self.assertTrue(move_scan_started.wait(2), "the move finished changing files")
+                release_scan.set()
+            background.join(5)
+            move.join(5)
+        self.assertFalse(background.is_alive())
+        self.assertFalse(move.is_alive())
+        self.assertEqual(published, [], "a scan that walked during the move published an intermediate snapshot")
+        self.assertEqual(set(self.library.ids()), {"1/a.mp3", "1/x.mp3", "2/later.mp3"})
+        self.assertEqual(self.hub.public()["renamed"], {"2/x.mp3": "1/x.mp3"})
+
+    def test_no_scan_publishes_between_two_files_of_one_move(self):
+        from unittest import mock
+        import doppler.library
+        with open(os.path.join(self.music, "2/y.mp3"), "wb") as handle:
+            handle.write(b"the second file")
+        self.library.scan(force=True)
+        second_entered, finish_second = threading.Event(), threading.Event()
+        background_attempt, scan_walked = threading.Event(), threading.Event()
+        release_scan, background_done = threading.Event(), threading.Event()
+        move_holds_lock = threading.Event()
+        real_walk = doppler.library.walk
+        real_move = self.hub._move_file
+        real_scan = self.library.scan
+        real_lock = self.library.scan_lock
+        published = []
+        class ObservedLock:
+            def acquire(self, blocking=True):
+                return real_lock.acquire(blocking=blocking)
+            def release(self):
+                real_lock.release()
+            def __enter__(self):
+                real_lock.acquire()
+                if threading.current_thread() is move:
+                    move_holds_lock.set()
+                return self
+            def __exit__(self, *args):
+                real_lock.release()
+        def moving(source, dest):
+            if source.endswith("/x.mp3"):
+                real_move(source, dest)
+                return
+            second_entered.set()
+            if not finish_second.wait(5):
+                raise RuntimeError("timed out waiting to move the second file")
+            real_move(source, dest)
+        def walk_during_move(root):
+            found = real_walk(root)
+            if threading.current_thread() is background:
+                scan_walked.set()
+                if not release_scan.wait(5):
+                    raise RuntimeError("timed out waiting to publish the scan")
+            return found
+        def scanning(force=False):
+            if threading.current_thread() is background:
+                background_attempt.set()
+            return real_scan(force=force)
+        def background_scan():
+            try:
+                if self.library.scan(force=True):
+                    published.append(set(self.library.ids()))
+            finally:
+                background_done.set()
+        def move_track():
+            self.hub.move_tracks({"folder": "1", "tracks": ["2/x.mp3", "2/y.mp3"]})
+        move = threading.Thread(target=move_track)
+        background = threading.Thread(target=background_scan)
+        with mock.patch("doppler.library.walk", side_effect=walk_during_move), \
+                mock.patch.object(self.hub, "_move_file", side_effect=moving), \
+                mock.patch.object(self.library, "scan", side_effect=scanning), \
+                mock.patch.object(self.library, "scan_lock", ObservedLock()):
+            move.start()
+            self.assertTrue(second_entered.wait(2), "the first file moved and the second is blocked")
+            background.start()
+            self.assertTrue(background_attempt.wait(2))
+            if move_holds_lock.is_set():
+                finish_second.set()
+                release_scan.set()
+            else:
+                self.assertTrue(scan_walked.wait(2), "the scan captured the intermediate library")
+                release_scan.set()
+                self.assertTrue(background_done.wait(2), "the intermediate scan published")
+                finish_second.set()
+            background.join(5)
+            move.join(5)
+        self.assertFalse(background.is_alive())
+        self.assertFalse(move.is_alive())
+        self.assertEqual(published, [], "a scan published between the two file moves")
+        self.assertEqual(set(self.library.ids()), {"1/a.mp3", "1/x.mp3", "1/y.mp3"})
+        self.assertEqual(self.hub.public()["renamed"], {"2/x.mp3": "1/x.mp3", "2/y.mp3": "1/y.mp3"})
+
     def test_moving_never_overwrites_or_leaves_the_library(self):
         import os
         with open(os.path.join(self.music, "1/x.mp3"), "wb") as handle:
@@ -416,6 +686,149 @@ class Plays(unittest.TestCase):
         self.assertEqual(Hub(self.dir.name, clock=Clock()).listening_months()[0]["seconds"], 180)
         self.assertEqual(self.hub.year_in_music(2026)["seconds"], 180)
         self.assertEqual(self.hub.year_in_music(2025)["seconds"], 0)
+
+
+class ApiSecurity(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.hub = Hub(self.dir.name)
+        self.server = make_server(self.hub, "127.0.0.1", 0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(2)
+        self.dir.cleanup()
+
+    def request(self, method, path, body=None, headers=None):
+        headers = dict(headers or {})
+        if isinstance(body, dict):
+            body = json.dumps(body).encode()
+            headers.setdefault("Content-Type", "application/json")
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        raw = response.read()
+        out = (response.status, {k.lower(): v for k, v in response.getheaders()},
+               json.loads(raw) if raw else None)
+        connection.close()
+        return out
+
+    def test_cross_origin_writes_are_rejected_without_cors_preflight(self):
+        status, headers, _ = self.request("POST", "/api/playlists", {"name": "CSRF"},
+                                          {"Origin": "https://evil.example"})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.hub.state["playlists"], {})
+        self.assertNotIn("access-control-allow-origin", headers)
+        status, headers, _ = self.request("OPTIONS", "/api/tracks/delete", headers={
+            "Origin": "https://evil.example", "Access-Control-Request-Method": "POST"})
+        self.assertEqual(status, 204)
+        self.assertNotIn("access-control-allow-origin", headers)
+        self.assertNotIn("access-control-allow-methods", headers)
+        self.assertNotIn("access-control-allow-headers", headers)
+
+    def test_native_and_same_origin_writes_still_work(self):
+        status, _, made = self.request("POST", "/api/playlists", {"name": "Native"})
+        self.assertEqual(status, 200)
+        playlist = made["playlist"]["id"]
+        origin = f"http://127.0.0.1:{self.port}"
+        status, _, _ = self.request("PUT", f"/api/playlists/{playlist}", {"name": "Same origin"},
+                                    {"Origin": origin})
+        self.assertEqual(status, 200)
+        status, _, _ = self.request("DELETE", f"/api/playlists/{playlist}", headers={"Origin": origin})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.hub.state["playlists"], {})
+
+    def test_https_same_origin_writes_work_through_a_proxy(self):
+        status, _, made = self.request("POST", "/api/playlists", {"name": "Native"})
+        self.assertEqual(status, 200)
+        playlist = made["playlist"]["id"]
+        host = "music.tail1234.ts.net"
+        status, _, _ = self.request("PUT", f"/api/playlists/{playlist}", {"name": "HTTPS"},
+                                    {"Origin": f"https://{host}", "Host": host})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.hub.state["playlists"][playlist]["name"], "HTTPS")
+
+    def test_body_bearing_writes_require_json(self):
+        body = json.dumps({"name": "Not JSON media type"}).encode()
+        status, _, _ = self.request("POST", "/api/playlists", body, {"Content-Type": "text/plain"})
+        self.assertEqual(status, 415)
+        self.assertEqual(self.hub.state["playlists"], {})
+        status, _, _ = self.request("POST", "/api/playlists", body)
+        self.assertEqual(status, 415)
+        self.assertEqual(self.hub.state["playlists"], {})
+        status, _, _ = self.request("POST", "/api/playlists", body,
+                                    {"Content-Type": "application/json; charset=utf-8"})
+        self.assertEqual(status, 200)
+
+
+class Shutdown(unittest.TestCase):
+    def test_sigterm_flushes_deferred_session_and_listening_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            music = os.path.join(d, "music")
+            os.makedirs(music)
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            env = dict(os.environ, XDG_DATA_HOME=os.path.join(d, "data"), XDG_CACHE_HOME=os.path.join(d, "cache"))
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            process = subprocess.Popen([sys.executable, os.path.join(root, "bin", "doppler"), "serve", music,
+                                        "--host", "127.0.0.1", "--port", str(port)],
+                                       cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            def request(path, body=None):
+                data = json.dumps(body).encode() if body is not None else None
+                headers = {"Content-Type": "application/json"} if data is not None else {}
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                connection.request("POST" if data is not None else "GET", path, body=data, headers=headers)
+                response = connection.getresponse()
+                payload = json.loads(response.read())
+                connection.close()
+                return payload
+            out, err = "", ""
+            try:
+                deadline = time.monotonic() + 5
+                while True:
+                    if process.poll() is not None:
+                        break
+                    try:
+                        request("/api/state")
+                        break
+                    except (OSError, http.client.HTTPException):
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.05)
+                session = {"device": "desk", "playlist": "f:1", "order": ["1/a.mp3"], "index": 0,
+                           "position": 1.0, "playing": True, "claim": True}
+                request("/api/session", session)
+                session.update(position=42.0, claim=False)
+                request("/api/session", session)
+                request("/api/plays", {"source": "desk-1", "plays": {},
+                                       "listened": {"2026-12": {"1/a.mp3": [1.0, 0]}}})
+                request("/api/plays", {"source": "desk-1", "plays": {},
+                                       "listened": {"2026-12": {"1/a.mp3": [42.0, 1]}}})
+                data_dir = os.path.join(d, "data", "doppler")
+                with open(os.path.join(data_dir, "hub.json")) as handle:
+                    before = json.load(handle)["sessions"]["f:1"]["position"]
+                with open(os.path.join(data_dir, "listening.json")) as handle:
+                    listening_before = json.load(handle)["desk-1"]["2026-12"]["1/a.mp3"]
+                process.send_signal(signal.SIGTERM)
+                out, err = process.communicate(timeout=10)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    out, err = process.communicate(timeout=5)
+            self.assertEqual(before, 1.0, "the new position was deferred before shutdown")
+            self.assertEqual(listening_before, [1.0, 0], "the new listening totals were deferred before shutdown")
+            with open(os.path.join(data_dir, "hub.json")) as handle:
+                saved = json.load(handle)
+            self.assertEqual(saved["sessions"]["f:1"]["position"], 42.0)
+            with open(os.path.join(data_dir, "listening.json")) as handle:
+                listened = json.load(handle)
+            self.assertEqual(listened["desk-1"]["2026-12"]["1/a.mp3"], [42.0, 1])
+            self.assertEqual(process.returncode, 0, f"stdout: {out}\nstderr: {err}")
 
 
 if __name__ == "__main__":

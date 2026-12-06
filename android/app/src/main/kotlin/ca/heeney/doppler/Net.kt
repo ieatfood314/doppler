@@ -7,7 +7,6 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.TrafficStats
 import android.net.Uri
-import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.OptIn
@@ -106,10 +105,7 @@ object Net {
         val was = _free.value
         if (was && !now) {
             // Into mobile data: anything still downloading for the screen stops here and now.
-            settle()
             synchronized(wifiOnly) { wifiOnly.toList() }.forEach { runCatching { it.disconnect() } }
-        } else if (!was && now) {
-            settle()
         }
         _free.value = now
         if (was != now) synchronized(listeners) { listeners.toList() }.forEach { it(now) }
@@ -170,7 +166,41 @@ object Net {
     @Synchronized
     fun used(): Long = if (prefs.getString("month", null) == month()) prefs.getLong("used", 0) else 0
 
-    fun hasBudget(): Boolean = used() < BUDGET
+    /** Bytes not yet charged are reserved while a progress request is in flight, so concurrent requests
+     * cannot each send against the same remaining allowance. */
+    private var reserved = 0L
+
+    @Synchronized
+    fun remaining(): Long = (BUDGET - used() - reserved).coerceAtLeast(0)
+
+    fun hasBudget(bytes: Long = 1): Boolean = remaining() >= bytes
+
+    @Synchronized
+    fun reserveMobile(bytes: Long): Boolean {
+        if (bytes < 0 || !hasBudget(bytes)) return false
+        reserved += bytes
+        return true
+    }
+
+    /** Reserve and return the size of the next read or write, or zero when the month is used up. */
+    @Synchronized
+    fun reserveMobileChunk(wanted: Int): Int {
+        val n = budgetedChunk(remaining(), wanted)
+        reserved += n
+        return n
+    }
+
+    @Synchronized
+    fun releaseMobile(bytes: Long) {
+        reserved = (reserved - bytes).coerceAtLeast(0)
+    }
+
+    /** Release a request's reservation and charge only its own conservative estimate. */
+    @Synchronized
+    fun finishMobile(bytes: Long, estimate: Long) {
+        releaseMobile(bytes)
+        charge(estimate)
+    }
 
     @Synchronized
     private fun charge(bytes: Long) {
@@ -180,35 +210,6 @@ object Net {
         prefs.edit().putString("month", m).putLong("used", before + bytes).apply()
     }
 
-    private fun uidBytes(): Long {
-        val uid = Process.myUid()
-        val rx = TrafficStats.getUidRxBytes(uid)
-        val tx = TrafficStats.getUidTxBytes(uid)
-        return if (rx < 0 || tx < 0) -1 else rx + tx
-    }
-
-    private var mark = -1L   // this app's byte count when the meter last settled
-
-    /** Bring the meter up to date. While on mobile data everything else is stopped, so every byte the
-     * app moved since the last look was a report; it's counted with a quarter on top for the
-     * tunnel's own headers. */
-    @Synchronized
-    private fun settle() {
-        val now = uidBytes()
-        if (!_free.value && mark >= 0 && now >= mark) charge((now - mark) * 5 / 4)
-        mark = now
-    }
-
-    /** Count a request made over mobile data: what the system saw, but never less than an estimate
-     * of it (for phones that don't keep per-app counts). */
-    @Synchronized
-    fun charged(estimate: Long) {
-        val before = mark
-        val now = uidBytes()
-        val seen = if (before >= 0 && now >= before) (now - before) * 5 / 4 else 0
-        charge(maxOf(seen, estimate))
-        mark = now
-    }
 }
 
 /** The player's (and the notification cover's) way to the hub: nothing is fetched over mobile data.

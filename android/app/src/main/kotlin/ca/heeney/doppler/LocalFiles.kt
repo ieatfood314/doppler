@@ -19,24 +19,38 @@ object LocalFiles {
      * so a failed look isn't taken for "nothing here". */
     fun find(context: Context, ids: Collection<String>): Map<String, Uri>? {
         if (!allowed(context) || ids.isEmpty()) return emptyMap()
-        // index every track id by its file name, then check the folders above it
-        val byName = HashMap<String, MutableList<String>>()
-        for (id in ids) byName.getOrPut(id.substringAfterLast("/")) { ArrayList() }.add(id)
-        val out = HashMap<String, Uri>()
         val columns = arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.RELATIVE_PATH, MediaStore.Audio.Media.DISPLAY_NAME)
         val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
         return runCatching {
+            val files = ArrayList<Pair<String, Uri>>()
             val cursor = context.contentResolver.query(collection, columns, null, null, null) ?: return null
             cursor.use { c ->
                 while (c.moveToNext()) {
                     val name = c.getString(2) ?: continue
-                    val candidates = byName[name] ?: continue
                     val path = (c.getString(1) ?: "").trimEnd('/') + "/" + name
-                    val id = candidates.firstOrNull { path == it || path.endsWith("/$it") } ?: continue
-                    if (id !in out) out[id] = ContentUris.withAppendedId(collection, c.getLong(0))
+                    files += path to ContentUris.withAppendedId(collection, c.getLong(0))
                 }
             }
-            out
+            matchLocalFiles(ids, files)
         }.getOrNull()
     }
+}
+
+/** Match media-index paths to library ids by the longest path suffix. A file gets a match only when its
+ * most specific id is unambiguous, and an id gets a local copy only when exactly one file claims it. */
+internal fun <T> matchLocalFiles(ids: Collection<String>, files: Collection<Pair<String, T>>): Map<String, T> {
+    val byName = HashMap<String, MutableList<String>>()
+    for (id in ids.distinct()) byName.getOrPut(id.substringAfterLast("/")) { ArrayList() }.add(id)
+    val matches = ArrayList<Pair<String, T>>()
+    for ((path, value) in files) {
+        val candidates = byName[path.substringAfterLast("/")]?.filter { path == it || path.endsWith("/$it") } ?: continue
+        val longest = candidates.maxOfOrNull { it.length } ?: continue
+        val best = candidates.filter { it.length == longest }
+        if (best.size == 1) matches += best.single() to value
+    }
+    val out = HashMap<String, T>()
+    for ((id, values) in matches.groupBy({ it.first }, { it.second })) {
+        if (values.size == 1) out[id] = values.single()
+    }
+    return out
 }

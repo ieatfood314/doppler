@@ -143,7 +143,7 @@ class Engine private constructor(private val context: Context) {
     private var pendingPlaylist: String? = null
     private var resumeOnWifiUntil = 0L  // stopped for want of Wi-Fi: carry on if it's back by then
     private var askSpeaker: PendingPlay? = null
-    private var speakerAllowedUntil = 0L
+    private val speakerConsent = SpeakerConsent(SPEAKER_GRACE_MS)
     private var uiVisible = 0
     private var lastReport = 0L
 
@@ -223,7 +223,7 @@ class Engine private constructor(private val context: Context) {
                     }
                     playing = playWhenReady
                     if (playing) resumeOnWifiUntil = 0
-                    if (!playing) speakerAllowedUntil = maxOf(speakerAllowedUntil, SystemClock.elapsedRealtime() + SPEAKER_GRACE_MS)
+                    if (!playing) speakerConsent.pause()
                     report(claim = playing)
                     loops()
                 }
@@ -263,7 +263,7 @@ class Engine private constructor(private val context: Context) {
     private fun routeChanged() {
         // A new route means a new decision: confirming the speaker once doesn't carry over. Only a press
         // of play is gated, so clearing this never stops what's already playing.
-        speakerAllowedUntil = 0
+        speakerConsent.reset()
         publish()
     }
 
@@ -742,7 +742,7 @@ class Engine private constructor(private val context: Context) {
 
     // ---------- playing
 
-    private fun speakerOk() = !Speaker.isPhone(context) || playing || SystemClock.elapsedRealtime() < speakerAllowedUntil
+    private fun speakerOk() = speakerConsent.allows(Speaker.isPhone(context), playing, SystemClock.elapsedRealtime())
 
     /** Every way of starting music comes through here, so the "out loud?" question can't be skipped. */
     fun requestPlay(playlist: String, track: String? = null, fresh: Boolean = false, confirmed: Boolean = false): Boolean {
@@ -751,7 +751,7 @@ class Engine private constructor(private val context: Context) {
             publish()
             return false
         }
-        if (confirmed) speakerAllowedUntil = SystemClock.elapsedRealtime() + SPEAKER_GRACE_MS
+        if (confirmed) speakerConsent.confirm(SystemClock.elapsedRealtime())
         askSpeaker = null
         resumeOnWifiUntil = 0
         // Now, while whatever asked (the screen, a widget's tap) still counts as the user's doing: Android only
@@ -890,7 +890,7 @@ class Engine private constructor(private val context: Context) {
         if (old == next || !wasPlaying || player.mediaItemCount == 0) return
         sessions[old] = Session(old, order, player.currentMediaItemIndex, player.currentPosition / 1000.0, false,
             store.device, hubNow(), unsent = true)
-        outbox[old] = (outbox[old]?.first ?: false) to System.currentTimeMillis()
+        outbox[old] = queuedReport(outbox[old], claim = false, now = System.currentTimeMillis())
     }
 
     private fun fresh() {
@@ -1087,10 +1087,7 @@ class Engine private constructor(private val context: Context) {
         val pos = if (player.mediaItemCount > 0) player.currentPosition / 1000.0 else sessions[playlist]?.position ?: 0.0
         sessions[playlist] = Session(playlist, order, idx, pos, playing, store.device, hubNow(), unsent = true)
         store.saveSessions(sessions)
-        val waiting = outbox[playlist]
-        // A claim still waiting to go keeps the time it was made, so a newer press elsewhere still beats it.
-        val at = if (!claim && waiting?.first == true) waiting.second else System.currentTimeMillis()
-        outbox[playlist] = (claim || waiting?.first == true) to at
+        outbox[playlist] = queuedReport(outbox[playlist], claim, System.currentTimeMillis())
         store.saveOutbox(outbox)
         wake.trySend(Unit)
         publish()

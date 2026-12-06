@@ -101,18 +101,20 @@ class Hub(val base: String) {
                 progress: Boolean = false): Reply {
         if (base.isBlank()) throw IOException("no hub set")
         val onWifi = Net.check()
+        val overhead = path.length + 1500L
         if (!onWifi) {
             if (!progress) throw NotOnWifi()
-            if (!Net.hasBudget()) throw NotOnWifi("this month's mobile data is used up")
+            if (!Net.hasBudget(overhead)) throw NotOnWifi("this month's mobile data is used up")
         }
         val out = body?.toString()?.toByteArray()
-        var received = 0L
         val conn = URL(base.trimEnd('/') + path).openConnection() as HttpURLConnection
+        val meter = ProgressMeter(overhead, Net::reserveMobile, Net::reserveMobileChunk, Net::releaseMobile)
         if (onWifi) Net.holdWhileOnWifi(conn)
-        var keep = false
         try {
             if (onWifi && !progress && !Net.free) throw NotOnWifi()   // left the Wi-Fi in the last moment
             conn.requestMethod = method
+            // Never reuse a socket whose route was chosen for an earlier request.
+            conn.setRequestProperty("Connection", "close")
             conn.connectTimeout = minOf(timeoutMs, 8000)
             conn.readTimeout = timeoutMs
             if (etag != null) conn.setRequestProperty("If-None-Match", etag)
@@ -120,8 +122,25 @@ class Hub(val base: String) {
                 conn.doOutput = true
                 conn.setRequestProperty("Content-Type", "application/json")
                 conn.setFixedLengthStreamingMode(out.size)
-                conn.outputStream.use { it.write(out) }
+                // Opening the stream can connect, so account for a metered route before that too.
+                if (progress) meter.start(!Net.free)
+                conn.outputStream.use { output ->
+                    if (!progress) output.write(out)
+                    else {
+                        var offset = 0
+                        while (offset < out.size) {
+                            // Check the route throughout a large upload. ProgressMeter keeps a mobile
+                            // route latched for this socket's lifetime, even if Wi-Fi comes back.
+                            val metered = !Net.free
+                            val n = meter.chunk(metered, minOf(8192, out.size - offset))
+                            output.write(out, offset, n)
+                            offset += n
+                        }
+                    }
+                }
             }
+            // A GET connects here, and a POST can change routes after its last write.
+            if (progress) meter.start(!Net.free)
             val code = conn.responseCode
             val stream = if (code >= 400) conn.errorStream else if (code == 304) null else conn.inputStream
             val bytes = java.io.ByteArrayOutputStream()
@@ -130,20 +149,22 @@ class Hub(val base: String) {
                 while (true) {
                     // a download that started on Wi-Fi stops the moment the phone leaves it
                     if (!progress && !Net.free) throw NotOnWifi()
-                    val n = s.read(chunk)
+                    val metered = progress && !Net.free
+                    val wanted = meter.chunk(metered, chunk.size)
+                    val n = s.read(chunk, 0, wanted)
+                    meter.read(wanted, n)
                     if (n < 0) break
-                    if (onWifi) Net.downloaded(n)
+                    if (!meter.metered) Net.downloaded(n)
                     bytes.write(chunk, 0, n)
                 }
             }
-            received = bytes.size().toLong()
-            // Over mobile data the connection is kept for the next report, which saves a TLS handshake each time.
-            keep = !onWifi
             return Reply(code, bytes.toString("UTF-8"), conn.getHeaderField("ETag"))
         } finally {
             Net.release(conn)
-            if (!keep) conn.disconnect()
-            if (!onWifi) Net.charged((out?.size ?: 0) + received + path.length + 1500L)
+            conn.disconnect()
+            // No-op if the request stayed on Wi-Fi; otherwise releases every phase's reservations,
+            // including a read or write that threw before returning its byte count.
+            meter.finish(Net::finishMobile)
         }
     }
 

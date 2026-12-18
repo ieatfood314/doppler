@@ -10,8 +10,6 @@ Window {
     minimumWidth: 640; minimumHeight: 460
     visible: true
     color: "#000000"
-    // Without this, Plasma shows its generic QR-code icon for the qml runtime.
-    icon: "doppler.svg"
     // The taskbar says what's playing, so it can be told without bringing the window up.
     title: st && st.playing && st.track ? st.track.title + (st.track.artist ? ", " + st.track.artist : "") + " · doppler" : "doppler"
 

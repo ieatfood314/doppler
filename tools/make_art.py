@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Writes the drawn assets: the widget numerals (the 1 and 2 as stars on a 5 by 7 grid, the same
 grid as Dots.kt and desktop/Main.qml) as Android vectors, and the app icon (Doppler wavefronts) as an
-Android vector and as the desktop SVG."""
+Android vector and as the desktop SVG and PNG."""
 import os
+import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RES = os.path.join(HERE, "..", "android", "app", "src", "main", "res")
@@ -144,5 +145,10 @@ for ch, rows in TIME.items():
 write(os.path.join(RES, "drawable", "dots_star.xml"), tight_vector("One star (a playlist with no key)", DOT))
 write(os.path.join(RES, "drawable", "ic_launcher_foreground.xml"), icon_vector())
 write(os.path.join(RES, "drawable", "ic_notification.xml"), mono_vector())
-write(os.path.join(HERE, "..", "desktop", "doppler.svg"), icon_svg())
+svg = os.path.join(HERE, "..", "desktop", "doppler.svg")
+write(svg, icon_svg())
+# Qt's Wayland taskbar handoff renders this SVG blank; give it a bitmap of the same artwork.
+subprocess.run(["convert", "-background", "none", "-density", "384", svg,
+                "-resize", "256x256", "-depth", "8", "-strip",
+                os.path.join(HERE, "..", "desktop", "doppler.png")], check=True)
 print("written")

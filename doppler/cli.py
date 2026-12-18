@@ -260,7 +260,7 @@ def open_ui():
         handle.write(str(os.getpid()))
     # The QML Window has no icon property on every Qt version we support. Qt's application
     # option works before the window is created, so Plasma doesn't use its generic QR icon.
-    icon = os.path.join(here, "desktop", "doppler.svg")
+    icon = os.path.join(here, "desktop", "doppler.png")
     os.execvpe(binary, [binary, "--apptype", "gui", "-qwindowicon", icon,
                         os.path.join(here, "desktop", "Main.qml"), "--", str(_port())], env)
 
